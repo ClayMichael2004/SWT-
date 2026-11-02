@@ -1,0 +1,198 @@
+package service_test
+
+import (
+	"context"
+
+	"swt-backend/internal/repository/postgres"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+type MockQuerier struct {
+	CreateRefreshTokenFunc         func(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error)
+	CreateSubscriptionFunc         func(ctx context.Context, arg postgres.CreateSubscriptionParams) (postgres.Subscription, error)
+	CreateUserFunc                 func(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error)
+	CreateWarrantyFunc             func(ctx context.Context, arg postgres.CreateWarrantyParams) (postgres.Warranty, error)
+	DeleteSubscriptionFunc         func(ctx context.Context, arg postgres.DeleteSubscriptionParams) (int64, error)
+	DeleteWarrantyFunc             func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error)
+	GetExpiringWarrantiesFunc      func(ctx context.Context, daysAhead int32) ([]postgres.Warranty, error)
+	GetExpiringWarrantiesWithUserFunc func(ctx context.Context, daysAhead int32) ([]postgres.GetExpiringWarrantiesWithUserRow, error)
+	GetRefreshTokenByHashFunc      func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	GetSubscriptionByIDFunc        func(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error)
+	GetUpcomingRenewalsFunc        func(ctx context.Context) ([]postgres.Subscription, error)
+	GetUpcomingRenewalsWithUserFunc func(ctx context.Context) ([]postgres.GetUpcomingRenewalsWithUserRow, error)
+	GetUserByEmailFunc             func(ctx context.Context, email string) (postgres.User, error)
+	GetUserByIDFunc                func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error)
+	GetValidRefreshTokenFunc       func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	GetWarrantyByIDFunc            func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error)
+	ListSubscriptionsByUserFunc    func(ctx context.Context, userID pgtype.UUID) ([]postgres.Subscription, error)
+	ListWarrantiesByUserFunc        func(ctx context.Context, userID pgtype.UUID) ([]postgres.Warranty, error)
+	RevokeAllUserRefreshTokensFunc func(ctx context.Context, userID pgtype.UUID) error
+	RevokeRefreshTokenFunc         func(ctx context.Context, tokenHash string) error
+	RevokeRefreshTokenIfValidFunc  func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	UpdateSubscriptionFunc         func(ctx context.Context, arg postgres.UpdateSubscriptionParams) (postgres.Subscription, error)
+	UpdateWarrantyFunc             func(ctx context.Context, arg postgres.UpdateWarrantyParams) (postgres.Warranty, error)
+}
+
+var _ postgres.Querier = (*MockQuerier)(nil)
+
+func (m *MockQuerier) CreateRefreshToken(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error) {
+	if m.CreateRefreshTokenFunc != nil {
+		return m.CreateRefreshTokenFunc(ctx, arg)
+	}
+	return postgres.RefreshToken{}, nil
+}
+
+func (m *MockQuerier) CreateSubscription(ctx context.Context, arg postgres.CreateSubscriptionParams) (postgres.Subscription, error) {
+	if m.CreateSubscriptionFunc != nil {
+		return m.CreateSubscriptionFunc(ctx, arg)
+	}
+	return postgres.Subscription{}, nil
+}
+
+func (m *MockQuerier) CreateUser(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error) {
+	if m.CreateUserFunc != nil {
+		return m.CreateUserFunc(ctx, arg)
+	}
+	return postgres.CreateUserRow{}, nil
+}
+
+func (m *MockQuerier) CreateWarranty(ctx context.Context, arg postgres.CreateWarrantyParams) (postgres.Warranty, error) {
+	if m.CreateWarrantyFunc != nil {
+		return m.CreateWarrantyFunc(ctx, arg)
+	}
+	return postgres.Warranty{}, nil
+}
+
+func (m *MockQuerier) DeleteSubscription(ctx context.Context, arg postgres.DeleteSubscriptionParams) (int64, error) {
+	if m.DeleteSubscriptionFunc != nil {
+		return m.DeleteSubscriptionFunc(ctx, arg)
+	}
+	return 1, nil
+}
+
+func (m *MockQuerier) DeleteWarranty(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error) {
+	if m.DeleteWarrantyFunc != nil {
+		return m.DeleteWarrantyFunc(ctx, arg)
+	}
+	return 1, nil
+}
+
+func (m *MockQuerier) GetExpiringWarranties(ctx context.Context, daysAhead int32) ([]postgres.Warranty, error) {
+	if m.GetExpiringWarrantiesFunc != nil {
+		return m.GetExpiringWarrantiesFunc(ctx, daysAhead)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) GetExpiringWarrantiesWithUser(ctx context.Context, daysAhead int32) ([]postgres.GetExpiringWarrantiesWithUserRow, error) {
+	if m.GetExpiringWarrantiesWithUserFunc != nil {
+		return m.GetExpiringWarrantiesWithUserFunc(ctx, daysAhead)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
+	if m.GetRefreshTokenByHashFunc != nil {
+		return m.GetRefreshTokenByHashFunc(ctx, tokenHash)
+	}
+	return postgres.RefreshToken{}, nil
+}
+
+func (m *MockQuerier) GetSubscriptionByID(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error) {
+	if m.GetSubscriptionByIDFunc != nil {
+		return m.GetSubscriptionByIDFunc(ctx, arg)
+	}
+	return postgres.Subscription{}, nil
+}
+
+func (m *MockQuerier) GetUpcomingRenewals(ctx context.Context) ([]postgres.Subscription, error) {
+	if m.GetUpcomingRenewalsFunc != nil {
+		return m.GetUpcomingRenewalsFunc(ctx)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) GetUpcomingRenewalsWithUser(ctx context.Context) ([]postgres.GetUpcomingRenewalsWithUserRow, error) {
+	if m.GetUpcomingRenewalsWithUserFunc != nil {
+		return m.GetUpcomingRenewalsWithUserFunc(ctx)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) GetUserByEmail(ctx context.Context, email string) (postgres.User, error) {
+	if m.GetUserByEmailFunc != nil {
+		return m.GetUserByEmailFunc(ctx, email)
+	}
+	return postgres.User{}, nil
+}
+
+func (m *MockQuerier) GetUserByID(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error) {
+	if m.GetUserByIDFunc != nil {
+		return m.GetUserByIDFunc(ctx, id)
+	}
+	return postgres.GetUserByIDRow{}, nil
+}
+
+func (m *MockQuerier) GetValidRefreshToken(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
+	if m.GetValidRefreshTokenFunc != nil {
+		return m.GetValidRefreshTokenFunc(ctx, tokenHash)
+	}
+	return postgres.RefreshToken{}, nil
+}
+
+func (m *MockQuerier) GetWarrantyByID(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error) {
+	if m.GetWarrantyByIDFunc != nil {
+		return m.GetWarrantyByIDFunc(ctx, arg)
+	}
+	return postgres.Warranty{}, nil
+}
+
+func (m *MockQuerier) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUID) ([]postgres.Subscription, error) {
+	if m.ListSubscriptionsByUserFunc != nil {
+		return m.ListSubscriptionsByUserFunc(ctx, userID)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) ListWarrantiesByUser(ctx context.Context, userID pgtype.UUID) ([]postgres.Warranty, error) {
+	if m.ListWarrantiesByUserFunc != nil {
+		return m.ListWarrantiesByUserFunc(ctx, userID)
+	}
+	return nil, nil
+}
+
+func (m *MockQuerier) RevokeAllUserRefreshTokens(ctx context.Context, userID pgtype.UUID) error {
+	if m.RevokeAllUserRefreshTokensFunc != nil {
+		return m.RevokeAllUserRefreshTokensFunc(ctx, userID)
+	}
+	return nil
+}
+
+func (m *MockQuerier) RevokeRefreshToken(ctx context.Context, tokenHash string) error {
+	if m.RevokeRefreshTokenFunc != nil {
+		return m.RevokeRefreshTokenFunc(ctx, tokenHash)
+	}
+	return nil
+}
+
+func (m *MockQuerier) RevokeRefreshTokenIfValid(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
+	if m.RevokeRefreshTokenIfValidFunc != nil {
+		return m.RevokeRefreshTokenIfValidFunc(ctx, tokenHash)
+	}
+	return postgres.RefreshToken{}, nil
+}
+
+func (m *MockQuerier) UpdateSubscription(ctx context.Context, arg postgres.UpdateSubscriptionParams) (postgres.Subscription, error) {
+	if m.UpdateSubscriptionFunc != nil {
+		return m.UpdateSubscriptionFunc(ctx, arg)
+	}
+	return postgres.Subscription{}, nil
+}
+
+func (m *MockQuerier) UpdateWarranty(ctx context.Context, arg postgres.UpdateWarrantyParams) (postgres.Warranty, error) {
+	if m.UpdateWarrantyFunc != nil {
+		return m.UpdateWarrantyFunc(ctx, arg)
+	}
+	return postgres.Warranty{}, nil
+}
