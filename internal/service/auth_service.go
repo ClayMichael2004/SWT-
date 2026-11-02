@@ -118,10 +118,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthT
 	return tokens, profile, nil
 }
 
-/* TODO: RefreshToken rotation */
-func (s *AuthService) reservedForRefresh() {}
-
-func (s *AuthService) placeholderRefreshToken(ctx context.Context, rawRefreshToken string) (*AuthTokens, error) {
+func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken string) (*AuthTokens, error) {
 	tokenHash := hashToken(rawRefreshToken)
 
 	// Atomic rotation: atomically revoke if active and not expired
