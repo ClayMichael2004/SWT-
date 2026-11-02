@@ -1,0 +1,114 @@
+package security_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"swt-backend/internal/platform/security"
+
+	"github.com/google/uuid"
+)
+
+func TestPasswordHashingAndVerification(t *testing.T) {
+	sm := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+
+	password := "CorrectHorseBatteryStaple123!"
+
+	hash, err := sm.HashPassword(password)
+	if err != nil {
+		t.Fatalf("HashPassword failed: %v", err)
+	}
+
+	if !strings.HasPrefix(hash, "$argon2id$") {
+		t.Errorf("expected hash to start with $argon2id$, got: %s", hash)
+	}
+
+	// Verify with correct password
+	if err := sm.VerifyPassword(password, hash); err != nil {
+		t.Errorf("VerifyPassword with correct password failed: %v", err)
+	}
+
+	// Verify with wrong password
+	if err := sm.VerifyPassword("WrongPassword123!", hash); err != security.ErrHashMismatch {
+		t.Errorf("VerifyPassword with wrong password: want ErrHashMismatch, got %v", err)
+	}
+
+	// Verify with malformed hash
+	if err := sm.VerifyPassword(password, "malformed_hash"); err != security.ErrHashMismatch {
+		t.Errorf("VerifyPassword with malformed hash: want ErrHashMismatch, got %v", err)
+	}
+
+	// Verify maximum password length rejection (mitigates DoS via huge password hashing)
+	tooLongPassword := strings.Repeat("A", 129)
+	if _, err := sm.HashPassword(tooLongPassword); err != security.ErrPasswordTooLong {
+		t.Errorf("HashPassword with 129 chars: want ErrPasswordTooLong, got %v", err)
+	}
+	if err := sm.VerifyPassword(tooLongPassword, hash); err != security.ErrPasswordTooLong {
+		t.Errorf("VerifyPassword with 129 chars: want ErrPasswordTooLong, got %v", err)
+	}
+}
+
+func TestAccessTokenGenerationAndVerification(t *testing.T) {
+	secret := "test-jwt-secret-key-minimum-32-chars-long"
+	sm := security.NewSecurityManager(secret, 15*time.Minute)
+
+	userID := uuid.New()
+
+	tokenStr, err := sm.GenerateAccessToken(userID)
+	if err != nil {
+		t.Fatalf("GenerateAccessToken failed: %v", err)
+	}
+
+	claims, err := sm.VerifyAccessToken(tokenStr)
+	if err != nil {
+		t.Fatalf("VerifyAccessToken failed: %v", err)
+	}
+
+	if claims.UserID != userID {
+		t.Errorf("VerifyAccessToken UserID mismatch: got %v, want %v", claims.UserID, userID)
+	}
+
+	// Verify with different secret
+	diffSM := security.NewSecurityManager("different-secret-key-minimum-32-chars-ok", 15*time.Minute)
+	if _, err := diffSM.VerifyAccessToken(tokenStr); err != security.ErrInvalidToken {
+		t.Errorf("expected ErrInvalidToken for mismatched secret, got %v", err)
+	}
+
+	// Verify expired token
+	expiredSM := security.NewSecurityManager(secret, -1*time.Minute)
+	expiredToken, err := expiredSM.GenerateAccessToken(userID)
+	if err != nil {
+		t.Fatalf("failed to generate expired token: %v", err)
+	}
+	if _, err := sm.VerifyAccessToken(expiredToken); err != security.ErrInvalidToken {
+		t.Errorf("expected ErrInvalidToken for expired token, got %v", err)
+	}
+
+	// Verify malformed token string
+	if _, err := sm.VerifyAccessToken("not.a.valid.jwt"); err != security.ErrInvalidToken {
+		t.Errorf("expected ErrInvalidToken for malformed token, got %v", err)
+	}
+}
+
+func TestRandomTokenGeneration(t *testing.T) {
+	sm := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+
+	token1, err := sm.GenerateRandomToken(32)
+	if err != nil {
+		t.Fatalf("GenerateRandomToken failed: %v", err)
+	}
+
+	token2, err := sm.GenerateRandomToken(32)
+	if err != nil {
+		t.Fatalf("GenerateRandomToken failed: %v", err)
+	}
+
+	if token1 == token2 {
+		t.Errorf("expected two random tokens to differ, but both were: %s", token1)
+	}
+
+	if len(token1) < 32 {
+		t.Errorf("expected base64 token length >= 32, got %d", len(token1))
+	}
+}

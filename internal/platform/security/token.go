@@ -1,0 +1,144 @@
+package security
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
+	"golang.org/x/crypto/argon2"
+)
+
+var (
+	ErrInvalidToken = errors.New("invalid or expired token")
+	ErrHashMismatch = errors.New("hash and password do not match")
+	ErrPasswordTooLong = errors.New("password exceeds maximum allowed length of 128 characters")
+)
+
+const (
+	tokenIssuer = "swt-api"
+	maxPasswordLen = 128
+	// DummyArgon2idHash is a valid precomputed Argon2id hash used for constant-time dummy verification
+	DummyArgon2idHash = "$argon2id$v=19$m=65536,t=1,p=4$dGVzdHNhbHRmb3JkdW1teTE$dGVzdGhhc2hmb3JkdW1teXRpbWluZ3Byb3RlY3Q"
+)
+
+type TokenClaims struct {
+	UserID uuid.UUID `json:"user_id"`
+	jwt.RegisteredClaims
+}
+
+type SecurityManager struct {
+	jwtSecret      []byte
+	accessDuration time.Duration
+}
+
+func NewSecurityManager(jwtSecret string, accessDuration time.Duration) *SecurityManager {
+	return &SecurityManager{
+		jwtSecret:      []byte(jwtSecret),
+		accessDuration: accessDuration,
+	}
+}
+
+// GenerateAccessToken signs a short-lived HMAC-SHA256 JWT
+func (s *SecurityManager) GenerateAccessToken(userID uuid.UUID) (string, error) {
+	claims := TokenClaims{
+		UserID: userID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Issuer:    tokenIssuer,
+			Subject:   userID.String(),
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.accessDuration)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
+	}
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	return token.SignedString(s.jwtSecret)
+}
+
+// VerifyAccessToken decodes and validates signature, algorithm, issuer, and expiration
+func (s *SecurityManager) VerifyAccessToken(tokenString string) (*TokenClaims, error) {
+	token, err := jwt.ParseWithClaims(tokenString, &TokenClaims{}, func(token *jwt.Token) (interface{}, error) {
+		// Strict algorithm check: prevent algorithm confusion attacks
+		if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
+			return nil, fmt.Errorf("unexpected signing algorithm: %v", token.Header["alg"])
+		}
+		return s.jwtSecret, nil
+	})
+	if err != nil {
+		return nil, ErrInvalidToken
+	}
+
+	claims, ok := token.Claims.(*TokenClaims)
+	if !ok || !token.Valid {
+		return nil, ErrInvalidToken
+	}
+
+	// Verify expected token issuer
+	if claims.Issuer != tokenIssuer {
+		return nil, ErrInvalidToken
+	}
+
+	return claims, nil
+}
+
+// GenerateRandomToken generates high-entropy strings for refresh tokens
+func (s *SecurityManager) GenerateRandomToken(bytesLen int) (string, error) {
+	if bytesLen < 32 {
+		bytesLen = 32
+	}
+	b := make([]byte, bytesLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// HashPassword hashes credentials using Argon2id with strict length bounds
+func (s *SecurityManager) HashPassword(password string) (string, error) {
+	if len(password) > maxPasswordLen {
+		return "", ErrPasswordTooLong
+	}
+
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+
+	hash := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
+	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
+	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
+
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, 64*1024, 1, 4, b64Salt, b64Hash), nil
+}
+
+// VerifyPassword validates raw password input against stored Argon2id string with constant-time comparison
+func (s *SecurityManager) VerifyPassword(password, encodedHash string) error {
+	if len(password) > maxPasswordLen {
+		return ErrPasswordTooLong
+	}
+
+	parts := strings.Split(encodedHash, "$")
+	if len(parts) != 6 || parts[1] != "argon2id" {
+		return ErrHashMismatch
+	}
+
+	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil {
+		return err
+	}
+
+	decodedHash, err := base64.RawStdEncoding.DecodeString(parts[5])
+	if err != nil {
+		return err
+	}
+
+	comparisonHash := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(decodedHash)))
+	if subtle.ConstantTimeCompare(decodedHash, comparisonHash) == 1 {
+		return nil
+	}
+	return ErrHashMismatch
+}
