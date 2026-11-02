@@ -15,14 +15,16 @@ import (
 )
 
 var (
-	ErrInvalidToken    = errors.New("invalid or expired token")
-	ErrHashMismatch    = errors.New("hash and password do not match")
+	ErrInvalidToken = errors.New("invalid or expired token")
+	ErrHashMismatch = errors.New("hash and password do not match")
 	ErrPasswordTooLong = errors.New("password exceeds maximum allowed length of 128 characters")
 )
 
 const (
-	tokenIssuer    = "swt-api"
+	tokenIssuer = "swt-api"
 	maxPasswordLen = 128
+	// DummyArgon2idHash is a valid precomputed Argon2id hash used for constant-time dummy verification
+	DummyArgon2idHash = "$argon2id$v=19$m=65536,t=1,p=4$dGVzdHNhbHRmb3JkdW1teTE$dGVzdGhhc2hmb3JkdW1teXRpbWluZ3Byb3RlY3Q"
 )
 
 type TokenClaims struct {
@@ -60,6 +62,7 @@ func (s *SecurityManager) GenerateAccessToken(userID uuid.UUID) (string, error) 
 // VerifyAccessToken decodes and validates signature, algorithm, issuer, and expiration
 func (s *SecurityManager) VerifyAccessToken(tokenString string) (*TokenClaims, error) {
 	token, err := jwt.ParseWithClaims(tokenString, &TokenClaims{}, func(token *jwt.Token) (interface{}, error) {
+		// Strict algorithm check: prevent algorithm confusion attacks
 		if token.Method.Alg() != jwt.SigningMethodHS256.Alg() {
 			return nil, fmt.Errorf("unexpected signing algorithm: %v", token.Header["alg"])
 		}
@@ -74,6 +77,7 @@ func (s *SecurityManager) VerifyAccessToken(tokenString string) (*TokenClaims, e
 		return nil, ErrInvalidToken
 	}
 
+	// Verify expected token issuer
 	if claims.Issuer != tokenIssuer {
 		return nil, ErrInvalidToken
 	}
@@ -81,6 +85,19 @@ func (s *SecurityManager) VerifyAccessToken(tokenString string) (*TokenClaims, e
 	return claims, nil
 }
 
+// GenerateRandomToken generates high-entropy strings for refresh tokens
+func (s *SecurityManager) GenerateRandomToken(bytesLen int) (string, error) {
+	if bytesLen < 32 {
+		bytesLen = 32
+	}
+	b := make([]byte, bytesLen)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// HashPassword hashes credentials using Argon2id with strict length bounds
 func (s *SecurityManager) HashPassword(password string) (string, error) {
 	if len(password) > maxPasswordLen {
 		return "", ErrPasswordTooLong
@@ -98,6 +115,7 @@ func (s *SecurityManager) HashPassword(password string) (string, error) {
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, 64*1024, 1, 4, b64Salt, b64Hash), nil
 }
 
+// VerifyPassword validates raw password input against stored Argon2id string with constant-time comparison
 func (s *SecurityManager) VerifyPassword(password, encodedHash string) error {
 	if len(password) > maxPasswordLen {
 		return ErrPasswordTooLong
