@@ -203,9 +203,17 @@ func (s *WarrantyService) DeleteWarranty(ctx context.Context, userID, warrantyID
 
 	// Securely clean up storage object if receipt URL is set and scoped to this tenant
 	if existing.ReceiptURL != "" && s.storage != nil {
-		go func(storageKey string) {
-			_ = s.storage.DeleteObject(context.Background(), storageKey)
-		}(existing.ReceiptURL)
+		expectedPrefix := fmt.Sprintf("receipts/%s/", userID.String())
+		if strings.Contains(existing.ReceiptURL, expectedPrefix) {
+			idx := strings.Index(existing.ReceiptURL, expectedPrefix)
+			key := existing.ReceiptURL[idx:]
+			// Ensure no path traversal and strictly scoped to tenant folder
+			if !strings.Contains(key, "..") && strings.HasPrefix(key, expectedPrefix) {
+				go func(storageKey string) {
+					_ = s.storage.DeleteObject(context.Background(), storageKey)
+				}(key)
+			}
+		}
 	}
 
 	return nil
