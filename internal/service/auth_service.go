@@ -94,6 +94,8 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthT
 	user, err := s.repo.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
+			// Defend against timing attacks: execute dummy Argon2id verification so duration matches
+			_ = s.secManager.VerifyPassword(password, security.DummyArgon2idHash)
 			return nil, nil, ErrInvalidCredentials
 		}
 		return nil, nil, err
