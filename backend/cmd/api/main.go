@@ -1,0 +1,214 @@
+package main
+
+import (
+	"context"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	httpHandler "swt-backend/internal/handler/http"
+	"swt-backend/internal/handler/http/middleware"
+	"swt-backend/internal/platform/notification"
+	"swt-backend/internal/platform/security"
+	"swt-backend/internal/platform/storage"
+	"swt-backend/internal/platform/worker"
+	"swt-backend/internal/repository/postgres"
+	"swt-backend/internal/service"
+
+	"github.com/gin-gonic/gin"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://postgres:postgres@localhost:5433/tracker_db?sslmode=disable"
+	}
+
+	jwtSecret := os.Getenv("JWT_SECRET")
+	isRelease := os.Getenv("GIN_MODE") == "release"
+	if jwtSecret == "" {
+		if isRelease {
+			log.Fatal("FATAL: JWT_SECRET environment variable must be set in release mode")
+		}
+		jwtSecret = "your-super-secret-jwt-key-minimum-32-chars-swt-vault"
+		log.Println("[SECURITY WARNING] Running with development fallback JWT_SECRET. Do NOT use in production!")
+	} else if isRelease && jwtSecret == "your-super-secret-jwt-key-minimum-32-chars-swt-vault" {
+		log.Fatal("FATAL: Production cannot run with known insecure default JWT_SECRET (CWE-798)")
+	}
+	if len(jwtSecret) < 32 {
+		log.Fatal("FATAL: JWT_SECRET must be at least 32 characters long for secure HS256 operation")
+	}
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// PostgreSQL connection pool
+	poolConfig, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		log.Fatalf("Unable to parse DB config: %v", err)
+	}
+	poolConfig.MaxConns = 25
+	poolConfig.MinConns = 5
+	poolConfig.MaxConnIdleTime = 15 * time.Minute
+	poolConfig.MaxConnLifetime = 1 * time.Hour
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
+	if err != nil {
+		log.Fatalf("Unable to connect to database: %v", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		log.Fatalf("Database ping failed: %v", err)
+	}
+	log.Println("Database connection pool established successfully")
+
+	// Storage & Notifications
+	storageProvider := storage.NewStorageFromEnv()
+
+	var dispatcher notification.Dispatcher = notification.NewLoggerDispatcher()
+	if webhookURL := os.Getenv("NOTIFICATION_WEBHOOK_URL"); webhookURL != "" {
+		dispatcher = notification.NewMultiDispatcher(
+			notification.NewLoggerDispatcher(),
+			notification.NewWebhookDispatcher(webhookURL),
+		)
+	}
+
+	// Security & Services
+	queries := postgres.New(pool)
+	secManager := security.NewSecurityManager(jwtSecret, 15*time.Minute)
+	authService := service.NewAuthService(queries, secManager)
+	subService := service.NewSubscriptionService(queries)
+	warrantyService := service.NewWarrantyService(queries, storageProvider)
+
+	// HTTP Handlers
+	authHandler := httpHandler.NewAuthHandler(authService)
+	subHandler := httpHandler.NewSubscriptionHandler(subService)
+	warrantyHandler := httpHandler.NewWarrantyHandler(warrantyService)
+
+	// Rate Limiters:
+	// 1. General IP Rate Limiter: 30 requests/sec, burst 60
+	generalRateLimiter := middleware.NewRateLimiter(30, 60)
+	defer generalRateLimiter.Stop()
+
+	// 2. Strict Auth Rate Limiter: 10 requests/minute, burst 10 (mitigates brute-force & Argon2 CPU exhaustion)
+	authRateLimiter := middleware.NewRateLimiter(10.0/60.0, 10)
+	defer authRateLimiter.Stop()
+
+	// 3. User Rate Limiter on Protected Routes: 20 requests/sec, burst 40 per user_id
+	userRateLimiter := middleware.NewRateLimiter(20, 40)
+	defer userRateLimiter.Stop()
+
+	// Setup Gin Engine
+	if isRelease {
+		gin.SetMode(gin.ReleaseMode)
+	}
+	router := gin.New()
+
+	// Defend against X-Forwarded-For IP spoofing: do not trust unverified reverse proxies
+	_ = router.SetTrustedProxies(nil)
+
+	router.Use(gin.Recovery())
+	router.Use(gin.Logger())
+	router.Use(middleware.MaxBodySizeMiddleware(1 << 20)) // 1 MB request body limit (mitigates memory exhaustion DoS)
+	router.Use(middleware.SecurityHeadersMiddleware())
+
+	// Configure CORS: explicit whitelist if configured, otherwise wildcard with credentials strictly disabled
+	var allowedOrigins []string
+	if originsEnv := os.Getenv("ALLOWED_ORIGINS"); originsEnv != "" {
+		allowedOrigins = strings.Split(originsEnv, ",")
+		for i := range allowedOrigins {
+			allowedOrigins[i] = strings.TrimSpace(allowedOrigins[i])
+		}
+	}
+	router.Use(middleware.CORSMiddleware(allowedOrigins...))
+	router.Use(generalRateLimiter.Middleware())
+
+	// Health check
+	router.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{
+			"status":    "healthy",
+			"timestamp": time.Now().UTC().Format(time.RFC3339),
+			"version":   "1.0.0",
+		})
+	})
+
+	// API v1 Routes
+	v1 := router.Group("/api/v1")
+	{
+		// Public Auth routes protected by strict auth rate limiter
+		auth := v1.Group("/auth")
+		auth.Use(authRateLimiter.Middleware())
+		{
+			auth.POST("/register", authHandler.Register)
+			auth.POST("/login", authHandler.Login)
+			auth.POST("/refresh", authHandler.Refresh)
+		}
+
+		// Protected Domain routes
+		protected := v1.Group("")
+		protected.Use(middleware.AuthMiddleware(secManager))
+		protected.Use(userRateLimiter.Middleware())
+		{
+			subHandler.RegisterRoutes(protected)
+			warrantyHandler.RegisterRoutes(protected)
+		}
+	}
+
+	// Background Lookahead Worker
+	workerInterval := 24 * time.Hour
+	if intervalStr := os.Getenv("WORKER_INTERVAL_HOURS"); intervalStr != "" {
+		if h, err := strconv.Atoi(intervalStr); err == nil && h > 0 {
+			workerInterval = time.Duration(h) * time.Hour
+		}
+	}
+	lookaheadDays := int32(30)
+	if daysStr := os.Getenv("WORKER_LOOKAHEAD_DAYS"); daysStr != "" {
+		if d, err := strconv.Atoi(daysStr); err == nil && d > 0 {
+			lookaheadDays = int32(d)
+		}
+	}
+
+	renewalWorker := worker.NewRenewalWorker(queries, dispatcher, workerInterval, lookaheadDays)
+	renewalWorker.Start(ctx)
+	defer renewalWorker.Stop()
+
+	// HTTP Server
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	go func() {
+		log.Printf("SubTrack & WarrantyVault API server listening on :%s\n", port)
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("Server listen failed: %v\n", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("Shutting down server gracefully...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Fatalf("Server forced to shutdown: %v", err)
+	}
+	log.Println("Server exited cleanly")
+}
