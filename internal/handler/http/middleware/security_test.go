@@ -100,3 +100,32 @@ func TestCORSMiddleware(t *testing.T) {
 	}
 }
 
+func TestMaxBodySizeMiddleware(t *testing.T) {
+	router := gin.New()
+	router.Use(middleware.MaxBodySizeMiddleware(10)) // 10 bytes limit
+	router.POST("/upload", func(c *gin.Context) {
+		buf := make([]byte, 50)
+		_, err := c.Request.Body.Read(buf)
+		if err != nil && err.Error() == "http: request body too large" {
+			c.String(http.StatusRequestEntityTooLarge, "too large")
+			return
+		}
+		c.String(http.StatusOK, "accepted")
+	})
+
+	// Request within limit
+	wSmall := httptest.NewRecorder()
+	reqSmall, _ := http.NewRequest(http.MethodPost, "/upload", strings.NewReader("12345"))
+	router.ServeHTTP(wSmall, reqSmall)
+	if wSmall.Code != http.StatusOK {
+		t.Errorf("expected 200, got %d", wSmall.Code)
+	}
+
+	// Request exceeding limit
+	wBig := httptest.NewRecorder()
+	reqBig, _ := http.NewRequest(http.MethodPost, "/upload", strings.NewReader("12345678901234567890"))
+	router.ServeHTTP(wBig, reqBig)
+	if wBig.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected 413 Request Entity Too Large, got %d", wBig.Code)
+	}
+}

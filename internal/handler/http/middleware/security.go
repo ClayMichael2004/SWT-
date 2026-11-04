@@ -19,6 +19,16 @@ func SecurityHeadersMiddleware() gin.HandlerFunc {
 	}
 }
 
+// MaxBodySizeMiddleware limits incoming request body size to mitigate DoS via large payloads
+func MaxBodySizeMiddleware(limitBytes int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limitBytes)
+		}
+		c.Next()
+	}
+}
+
 // CORSMiddleware configures Cross-Origin Resource Sharing with safe defaults.
 // Defense-in-depth: Never reflect arbitrary Origin with Access-Control-Allow-Credentials: true (CWE-942).
 func CORSMiddleware(allowedOrigins ...string) gin.HandlerFunc {
