@@ -1,6 +1,14 @@
 bin/
 *.exe
 *.test
+*.zip
 .DS_Store
 .env
 pgdata/
+
+# Frontend / Mobile
+node_modules/
+.expo/
+dist/
+web-build/
+*.tsbuildinfo
