@@ -8,6 +8,11 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type DispatchedNotification struct {
+	DedupKey     string             `json:"dedup_key"`
+	DispatchedAt pgtype.Timestamptz `json:"dispatched_at"`
+}
+
 type RefreshToken struct {
 	ID        pgtype.UUID        `json:"id"`
 	UserID    pgtype.UUID        `json:"user_id"`
@@ -30,6 +35,7 @@ type Subscription struct {
 	IsActive           bool               `json:"is_active"`
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	ReminderTime       string             `json:"reminder_time"`
 }
 
 type User struct {
@@ -41,17 +47,31 @@ type User struct {
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
 }
 
+type UserPushToken struct {
+	ID            pgtype.UUID        `json:"id"`
+	UserID        pgtype.UUID        `json:"user_id"`
+	ExpoPushToken string             `json:"expo_push_token"`
+	Platform      string             `json:"platform"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
 type Warranty struct {
-	ID             pgtype.UUID        `json:"id"`
-	UserID         pgtype.UUID        `json:"user_id"`
-	ItemName       string             `json:"item_name"`
-	Brand          pgtype.Text        `json:"brand"`
-	SerialNumber   pgtype.Text        `json:"serial_number"`
-	PurchaseDate   pgtype.Date        `json:"purchase_date"`
-	ExpiryDate     pgtype.Date        `json:"expiry_date"`
-	ReceiptUrl     pgtype.Text        `json:"receipt_url"`
-	SupportContact pgtype.Text        `json:"support_contact"`
-	Notes          pgtype.Text        `json:"notes"`
-	CreatedAt      pgtype.Timestamptz `json:"created_at"`
-	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+	ID                 pgtype.UUID        `json:"id"`
+	UserID             pgtype.UUID        `json:"user_id"`
+	ItemName           string             `json:"item_name"`
+	Brand              pgtype.Text        `json:"brand"`
+	SerialNumber       pgtype.Text        `json:"serial_number"`
+	PurchaseDate       pgtype.Date        `json:"purchase_date"`
+	ExpiryDate         pgtype.Date        `json:"expiry_date"`
+	ReceiptUrl         pgtype.Text        `json:"receipt_url"`
+	SupportContact     pgtype.Text        `json:"support_contact"`
+	Notes              pgtype.Text        `json:"notes"`
+	CreatedAt          pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
+	Price              pgtype.Numeric     `json:"price"`
+	Model              pgtype.Text        `json:"model"`
+	SupportUrl         pgtype.Text        `json:"support_url"`
+	ReminderDaysBefore int32              `json:"reminder_days_before"`
+	ReminderTime       string             `json:"reminder_time"`
 }

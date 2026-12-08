@@ -20,11 +20,12 @@ INSERT INTO subscriptions (
     currency,
     billing_cycle,
     next_billing_date,
-    reminder_days_before
+    reminder_days_before,
+    reminder_time
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
 )
-RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at
+RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
 `
 
 type CreateSubscriptionParams struct {
@@ -36,6 +37,7 @@ type CreateSubscriptionParams struct {
 	BillingCycle       string         `json:"billing_cycle"`
 	NextBillingDate    pgtype.Date    `json:"next_billing_date"`
 	ReminderDaysBefore int32          `json:"reminder_days_before"`
+	ReminderTime       string         `json:"reminder_time"`
 }
 
 func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscriptionParams) (Subscription, error) {
@@ -48,6 +50,7 @@ func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscription
 		arg.BillingCycle,
 		arg.NextBillingDate,
 		arg.ReminderDaysBefore,
+		arg.ReminderTime,
 	)
 	var i Subscription
 	err := row.Scan(
@@ -63,6 +66,7 @@ func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscription
 		&i.IsActive,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReminderTime,
 	)
 	return i, err
 }
@@ -86,7 +90,7 @@ func (q *Queries) DeleteSubscription(ctx context.Context, arg DeleteSubscription
 }
 
 const getSubscriptionByID = `-- name: GetSubscriptionByID :one
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
 FROM subscriptions
 WHERE id = $1 AND user_id = $2
 `
@@ -112,12 +116,13 @@ func (q *Queries) GetSubscriptionByID(ctx context.Context, arg GetSubscriptionBy
 		&i.IsActive,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReminderTime,
 	)
 	return i, err
 }
 
 const getUpcomingRenewals = `-- name: GetUpcomingRenewals :many
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
 FROM subscriptions
 WHERE is_active = TRUE
   AND next_billing_date <= (CURRENT_DATE + (reminder_days_before * INTERVAL '1 day'))
@@ -146,6 +151,7 @@ func (q *Queries) GetUpcomingRenewals(ctx context.Context) ([]Subscription, erro
 			&i.IsActive,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReminderTime,
 		); err != nil {
 			return nil, err
 		}
@@ -168,7 +174,8 @@ SELECT
     s.currency,
     s.billing_cycle,
     s.next_billing_date,
-    s.reminder_days_before
+    s.reminder_days_before,
+    s.reminder_time
 FROM subscriptions s
 JOIN users u ON s.user_id = u.id
 WHERE s.is_active = TRUE
@@ -187,6 +194,7 @@ type GetUpcomingRenewalsWithUserRow struct {
 	BillingCycle       string         `json:"billing_cycle"`
 	NextBillingDate    pgtype.Date    `json:"next_billing_date"`
 	ReminderDaysBefore int32          `json:"reminder_days_before"`
+	ReminderTime       string         `json:"reminder_time"`
 }
 
 func (q *Queries) GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomingRenewalsWithUserRow, error) {
@@ -209,6 +217,7 @@ func (q *Queries) GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomin
 			&i.BillingCycle,
 			&i.NextBillingDate,
 			&i.ReminderDaysBefore,
+			&i.ReminderTime,
 		); err != nil {
 			return nil, err
 		}
@@ -221,7 +230,7 @@ func (q *Queries) GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomin
 }
 
 const listSubscriptionsByUser = `-- name: ListSubscriptionsByUser :many
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
 FROM subscriptions
 WHERE user_id = $1
 ORDER BY next_billing_date ASC
@@ -249,6 +258,55 @@ func (q *Queries) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUI
 			&i.IsActive,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.ReminderTime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSubscriptionsByUserPaginated = `-- name: ListSubscriptionsByUserPaginated :many
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+FROM subscriptions
+WHERE user_id = $1
+ORDER BY next_billing_date ASC
+LIMIT $2 OFFSET $3
+`
+
+type ListSubscriptionsByUserPaginatedParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Limit  int32       `json:"limit"`
+	Offset int32       `json:"offset"`
+}
+
+func (q *Queries) ListSubscriptionsByUserPaginated(ctx context.Context, arg ListSubscriptionsByUserPaginatedParams) ([]Subscription, error) {
+	rows, err := q.db.Query(ctx, listSubscriptionsByUserPaginated, arg.UserID, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Subscription{}
+	for rows.Next() {
+		var i Subscription
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Name,
+			&i.Category,
+			&i.Amount,
+			&i.Currency,
+			&i.BillingCycle,
+			&i.NextBillingDate,
+			&i.ReminderDaysBefore,
+			&i.IsActive,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ReminderTime,
 		); err != nil {
 			return nil, err
 		}
@@ -270,10 +328,11 @@ SET
     billing_cycle = COALESCE($5::billing_period, billing_cycle),
     next_billing_date = COALESCE($6, next_billing_date),
     reminder_days_before = COALESCE($7, reminder_days_before),
-    is_active = COALESCE($8, is_active),
+    reminder_time = COALESCE($8, reminder_time),
+    is_active = COALESCE($9, is_active),
     updated_at = NOW()
-WHERE id = $9 AND user_id = $10
-RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at
+WHERE id = $10 AND user_id = $11
+RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
 `
 
 type UpdateSubscriptionParams struct {
@@ -284,6 +343,7 @@ type UpdateSubscriptionParams struct {
 	BillingCycle       interface{}    `json:"billing_cycle"`
 	NextBillingDate    pgtype.Date    `json:"next_billing_date"`
 	ReminderDaysBefore pgtype.Int4    `json:"reminder_days_before"`
+	ReminderTime       pgtype.Text    `json:"reminder_time"`
 	IsActive           pgtype.Bool    `json:"is_active"`
 	ID                 pgtype.UUID    `json:"id"`
 	UserID             pgtype.UUID    `json:"user_id"`
@@ -298,6 +358,7 @@ func (q *Queries) UpdateSubscription(ctx context.Context, arg UpdateSubscription
 		arg.BillingCycle,
 		arg.NextBillingDate,
 		arg.ReminderDaysBefore,
+		arg.ReminderTime,
 		arg.IsActive,
 		arg.ID,
 		arg.UserID,
@@ -316,6 +377,7 @@ func (q *Queries) UpdateSubscription(ctx context.Context, arg UpdateSubscription
 		&i.IsActive,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.ReminderTime,
 	)
 	return i, err
 }

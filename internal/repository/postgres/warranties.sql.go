@@ -17,27 +17,37 @@ INSERT INTO warranties (
     item_name,
     brand,
     serial_number,
+    model,
+    price,
     purchase_date,
     expiry_date,
+    reminder_days_before,
+    reminder_time,
     receipt_url,
     support_contact,
+    support_url,
     notes
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
 )
-RETURNING id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at
+RETURNING id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
 `
 
 type CreateWarrantyParams struct {
-	UserID         pgtype.UUID `json:"user_id"`
-	ItemName       string      `json:"item_name"`
-	Brand          pgtype.Text `json:"brand"`
-	SerialNumber   pgtype.Text `json:"serial_number"`
-	PurchaseDate   pgtype.Date `json:"purchase_date"`
-	ExpiryDate     pgtype.Date `json:"expiry_date"`
-	ReceiptUrl     pgtype.Text `json:"receipt_url"`
-	SupportContact pgtype.Text `json:"support_contact"`
-	Notes          pgtype.Text `json:"notes"`
+	UserID             pgtype.UUID    `json:"user_id"`
+	ItemName           string         `json:"item_name"`
+	Brand              pgtype.Text    `json:"brand"`
+	SerialNumber       pgtype.Text    `json:"serial_number"`
+	Model              pgtype.Text    `json:"model"`
+	Price              pgtype.Numeric `json:"price"`
+	PurchaseDate       pgtype.Date    `json:"purchase_date"`
+	ExpiryDate         pgtype.Date    `json:"expiry_date"`
+	ReminderDaysBefore int32          `json:"reminder_days_before"`
+	ReminderTime       string         `json:"reminder_time"`
+	ReceiptUrl         pgtype.Text    `json:"receipt_url"`
+	SupportContact     pgtype.Text    `json:"support_contact"`
+	SupportUrl         pgtype.Text    `json:"support_url"`
+	Notes              pgtype.Text    `json:"notes"`
 }
 
 func (q *Queries) CreateWarranty(ctx context.Context, arg CreateWarrantyParams) (Warranty, error) {
@@ -46,10 +56,15 @@ func (q *Queries) CreateWarranty(ctx context.Context, arg CreateWarrantyParams) 
 		arg.ItemName,
 		arg.Brand,
 		arg.SerialNumber,
+		arg.Model,
+		arg.Price,
 		arg.PurchaseDate,
 		arg.ExpiryDate,
+		arg.ReminderDaysBefore,
+		arg.ReminderTime,
 		arg.ReceiptUrl,
 		arg.SupportContact,
+		arg.SupportUrl,
 		arg.Notes,
 	)
 	var i Warranty
@@ -66,6 +81,11 @@ func (q *Queries) CreateWarranty(ctx context.Context, arg CreateWarrantyParams) 
 		&i.Notes,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Price,
+		&i.Model,
+		&i.SupportUrl,
+		&i.ReminderDaysBefore,
+		&i.ReminderTime,
 	)
 	return i, err
 }
@@ -89,7 +109,7 @@ func (q *Queries) DeleteWarranty(ctx context.Context, arg DeleteWarrantyParams) 
 }
 
 const getExpiringWarranties = `-- name: GetExpiringWarranties :many
-SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at
+SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
 FROM warranties
 WHERE expiry_date <= (CURRENT_DATE + ($1::int * INTERVAL '1 day'))
   AND expiry_date >= CURRENT_DATE
@@ -117,6 +137,11 @@ func (q *Queries) GetExpiringWarranties(ctx context.Context, daysAhead int32) ([
 			&i.Notes,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Price,
+			&i.Model,
+			&i.SupportUrl,
+			&i.ReminderDaysBefore,
+			&i.ReminderTime,
 		); err != nil {
 			return nil, err
 		}
@@ -188,7 +213,7 @@ func (q *Queries) GetExpiringWarrantiesWithUser(ctx context.Context, daysAhead i
 }
 
 const getWarrantyByID = `-- name: GetWarrantyByID :one
-SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at
+SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
 FROM warranties
 WHERE id = $1 AND user_id = $2
 `
@@ -214,12 +239,17 @@ func (q *Queries) GetWarrantyByID(ctx context.Context, arg GetWarrantyByIDParams
 		&i.Notes,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Price,
+		&i.Model,
+		&i.SupportUrl,
+		&i.ReminderDaysBefore,
+		&i.ReminderTime,
 	)
 	return i, err
 }
 
 const listWarrantiesByUser = `-- name: ListWarrantiesByUser :many
-SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at
+SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
 FROM warranties
 WHERE user_id = $1
 ORDER BY expiry_date ASC
@@ -247,6 +277,63 @@ func (q *Queries) ListWarrantiesByUser(ctx context.Context, userID pgtype.UUID) 
 			&i.Notes,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.Price,
+			&i.Model,
+			&i.SupportUrl,
+			&i.ReminderDaysBefore,
+			&i.ReminderTime,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWarrantiesByUserPaginated = `-- name: ListWarrantiesByUserPaginated :many
+SELECT id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
+FROM warranties
+WHERE user_id = $1
+ORDER BY expiry_date ASC
+LIMIT $2 OFFSET $3
+`
+
+type ListWarrantiesByUserPaginatedParams struct {
+	UserID pgtype.UUID `json:"user_id"`
+	Limit  int32       `json:"limit"`
+	Offset int32       `json:"offset"`
+}
+
+func (q *Queries) ListWarrantiesByUserPaginated(ctx context.Context, arg ListWarrantiesByUserPaginatedParams) ([]Warranty, error) {
+	rows, err := q.db.Query(ctx, listWarrantiesByUserPaginated, arg.UserID, arg.Limit, arg.Offset)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Warranty{}
+	for rows.Next() {
+		var i Warranty
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.ItemName,
+			&i.Brand,
+			&i.SerialNumber,
+			&i.PurchaseDate,
+			&i.ExpiryDate,
+			&i.ReceiptUrl,
+			&i.SupportContact,
+			&i.Notes,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.Price,
+			&i.Model,
+			&i.SupportUrl,
+			&i.ReminderDaysBefore,
+			&i.ReminderTime,
 		); err != nil {
 			return nil, err
 		}
@@ -262,40 +349,69 @@ const updateWarranty = `-- name: UpdateWarranty :one
 UPDATE warranties
 SET 
     item_name = COALESCE($1, item_name),
-    brand = COALESCE($2, brand),
-    serial_number = COALESCE($3, serial_number),
-    purchase_date = COALESCE($4, purchase_date),
-    expiry_date = COALESCE($5, expiry_date),
-    receipt_url = COALESCE($6, receipt_url),
-    support_contact = COALESCE($7, support_contact),
-    notes = COALESCE($8, notes),
+    brand = CASE WHEN $2::boolean THEN $3 ELSE brand END,
+    serial_number = CASE WHEN $4::boolean THEN $5 ELSE serial_number END,
+    model = CASE WHEN $6::boolean THEN $7 ELSE model END,
+    price = COALESCE($8, price),
+    purchase_date = COALESCE($9, purchase_date),
+    expiry_date = COALESCE($10, expiry_date),
+    reminder_days_before = COALESCE($11, reminder_days_before),
+    reminder_time = COALESCE($12, reminder_time),
+    receipt_url = CASE WHEN $13::boolean THEN $14 ELSE receipt_url END,
+    support_contact = CASE WHEN $15::boolean THEN $16 ELSE support_contact END,
+    support_url = CASE WHEN $17::boolean THEN $18 ELSE support_url END,
+    notes = CASE WHEN $19::boolean THEN $20 ELSE notes END,
     updated_at = NOW()
-WHERE id = $9 AND user_id = $10
-RETURNING id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at
+WHERE id = $21 AND user_id = $22
+RETURNING id, user_id, item_name, brand, serial_number, purchase_date, expiry_date, receipt_url, support_contact, notes, created_at, updated_at, price, model, support_url, reminder_days_before, reminder_time
 `
 
 type UpdateWarrantyParams struct {
-	ItemName       pgtype.Text `json:"item_name"`
-	Brand          pgtype.Text `json:"brand"`
-	SerialNumber   pgtype.Text `json:"serial_number"`
-	PurchaseDate   pgtype.Date `json:"purchase_date"`
-	ExpiryDate     pgtype.Date `json:"expiry_date"`
-	ReceiptUrl     pgtype.Text `json:"receipt_url"`
-	SupportContact pgtype.Text `json:"support_contact"`
-	Notes          pgtype.Text `json:"notes"`
-	ID             pgtype.UUID `json:"id"`
-	UserID         pgtype.UUID `json:"user_id"`
+	ItemName           pgtype.Text    `json:"item_name"`
+	SetBrand           bool           `json:"set_brand"`
+	Brand              pgtype.Text    `json:"brand"`
+	SetSerialNumber    bool           `json:"set_serial_number"`
+	SerialNumber       pgtype.Text    `json:"serial_number"`
+	SetModel           bool           `json:"set_model"`
+	Model              pgtype.Text    `json:"model"`
+	Price              pgtype.Numeric `json:"price"`
+	PurchaseDate       pgtype.Date    `json:"purchase_date"`
+	ExpiryDate         pgtype.Date    `json:"expiry_date"`
+	ReminderDaysBefore pgtype.Int4    `json:"reminder_days_before"`
+	ReminderTime       pgtype.Text    `json:"reminder_time"`
+	SetReceiptUrl      bool           `json:"set_receipt_url"`
+	ReceiptUrl         pgtype.Text    `json:"receipt_url"`
+	SetSupportContact  bool           `json:"set_support_contact"`
+	SupportContact     pgtype.Text    `json:"support_contact"`
+	SetSupportUrl      bool           `json:"set_support_url"`
+	SupportUrl         pgtype.Text    `json:"support_url"`
+	SetNotes           bool           `json:"set_notes"`
+	Notes              pgtype.Text    `json:"notes"`
+	ID                 pgtype.UUID    `json:"id"`
+	UserID             pgtype.UUID    `json:"user_id"`
 }
 
 func (q *Queries) UpdateWarranty(ctx context.Context, arg UpdateWarrantyParams) (Warranty, error) {
 	row := q.db.QueryRow(ctx, updateWarranty,
 		arg.ItemName,
+		arg.SetBrand,
 		arg.Brand,
+		arg.SetSerialNumber,
 		arg.SerialNumber,
+		arg.SetModel,
+		arg.Model,
+		arg.Price,
 		arg.PurchaseDate,
 		arg.ExpiryDate,
+		arg.ReminderDaysBefore,
+		arg.ReminderTime,
+		arg.SetReceiptUrl,
 		arg.ReceiptUrl,
+		arg.SetSupportContact,
 		arg.SupportContact,
+		arg.SetSupportUrl,
+		arg.SupportUrl,
+		arg.SetNotes,
 		arg.Notes,
 		arg.ID,
 		arg.UserID,
@@ -314,6 +430,11 @@ func (q *Queries) UpdateWarranty(ctx context.Context, arg UpdateWarrantyParams) 
 		&i.Notes,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Price,
+		&i.Model,
+		&i.SupportUrl,
+		&i.ReminderDaysBefore,
+		&i.ReminderTime,
 	)
 	return i, err
 }

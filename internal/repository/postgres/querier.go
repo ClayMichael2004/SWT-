@@ -11,11 +11,13 @@ import (
 )
 
 type Querier interface {
+	ClaimNotificationDispatch(ctx context.Context, dedupKey string) (string, error)
 	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error)
 	CreateSubscription(ctx context.Context, arg CreateSubscriptionParams) (Subscription, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	CreateWarranty(ctx context.Context, arg CreateWarrantyParams) (Warranty, error)
 	DeleteSubscription(ctx context.Context, arg DeleteSubscriptionParams) (int64, error)
+	DeleteUserPushToken(ctx context.Context, arg DeleteUserPushTokenParams) error
 	DeleteWarranty(ctx context.Context, arg DeleteWarrantyParams) (int64, error)
 	GetExpiringWarranties(ctx context.Context, daysAhead int32) ([]Warranty, error)
 	GetExpiringWarrantiesWithUser(ctx context.Context, daysAhead int32) ([]GetExpiringWarrantiesWithUserRow, error)
@@ -23,17 +25,25 @@ type Querier interface {
 	GetSubscriptionByID(ctx context.Context, arg GetSubscriptionByIDParams) (Subscription, error)
 	GetUpcomingRenewals(ctx context.Context) ([]Subscription, error)
 	GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomingRenewalsWithUserRow, error)
+	GetUserAuthByID(ctx context.Context, id pgtype.UUID) (User, error)
 	GetUserByEmail(ctx context.Context, email string) (User, error)
 	GetUserByID(ctx context.Context, id pgtype.UUID) (GetUserByIDRow, error)
 	GetValidRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error)
 	GetWarrantyByID(ctx context.Context, arg GetWarrantyByIDParams) (Warranty, error)
 	ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUID) ([]Subscription, error)
+	ListSubscriptionsByUserPaginated(ctx context.Context, arg ListSubscriptionsByUserPaginatedParams) ([]Subscription, error)
+	ListUserPushTokens(ctx context.Context, userID pgtype.UUID) ([]string, error)
 	ListWarrantiesByUser(ctx context.Context, userID pgtype.UUID) ([]Warranty, error)
+	ListWarrantiesByUserPaginated(ctx context.Context, arg ListWarrantiesByUserPaginatedParams) ([]Warranty, error)
+	PruneDispatchedNotifications(ctx context.Context) error
+	ReleaseNotificationDispatch(ctx context.Context, dedupKey string) error
 	RevokeAllUserRefreshTokens(ctx context.Context, userID pgtype.UUID) error
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
 	RevokeRefreshTokenIfValid(ctx context.Context, tokenHash string) (RefreshToken, error)
 	UpdateSubscription(ctx context.Context, arg UpdateSubscriptionParams) (Subscription, error)
+	UpdateUserPassword(ctx context.Context, arg UpdateUserPasswordParams) error
 	UpdateWarranty(ctx context.Context, arg UpdateWarrantyParams) (Warranty, error)
+	UpsertUserPushToken(ctx context.Context, arg UpsertUserPushTokenParams) (UserPushToken, error)
 }
 
 var _ Querier = (*Queries)(nil)
