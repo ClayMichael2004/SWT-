@@ -71,3 +71,60 @@ func TestMultiDispatcher(t *testing.T) {
 		t.Errorf("multi dispatch failed: %v", err)
 	}
 }
+
+func TestExpoPushDispatcher(t *testing.T) {
+	var payload map[string]interface{}
+	var authHdr string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr = r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":{"status":"ok"}}`))
+	}))
+	defer server.Close()
+
+	d := notification.NewExpoPushDispatcher(server.URL, "expo_secret_token")
+
+	// Non-Expo recipient should be skipped gracefully
+	if err := d.Dispatch(context.Background(), notification.NotificationMessage{
+		Recipient: "user@example.com",
+		Title:     "Email Only",
+	}); err != nil {
+		t.Fatalf("expected nil for non-Expo recipient, got %v", err)
+	}
+	if payload != nil {
+		t.Errorf("expected no HTTP call for email recipient")
+	}
+
+	// Expo token triggers HTTP POST
+	if err := d.Dispatch(context.Background(), notification.NotificationMessage{
+		Recipient: "ExponentPushToken[abc123]",
+		Type:      notification.TypeSubscriptionRenewal,
+		Title:     "Spotify Renews Tomorrow",
+		Body:      "Charge of 9.99 USD",
+	}); err != nil {
+		t.Fatalf("expo push dispatch failed: %v", err)
+	}
+	if authHdr != "Bearer expo_secret_token" {
+		t.Errorf("expected Bearer auth header, got %q", authHdr)
+	}
+	if payload["to"] != "ExponentPushToken[abc123]" || payload["channelId"] != "swt_reminders_v2" {
+		t.Errorf("unexpected Expo payload: %+v", payload)
+	}
+
+	// Failing child dispatcher propagates through MultiDispatcher
+	failServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer failServer.Close()
+	multi := notification.NewMultiDispatcher(
+		notification.NewLoggerDispatcher(),
+		notification.NewWebhookDispatcher(failServer.URL),
+	)
+	if err := multi.Dispatch(context.Background(), notification.NotificationMessage{
+		Recipient: "user@example.com",
+		Title:     "Failing Webhook",
+	}); err == nil {
+		t.Errorf("expected MultiDispatcher to surface child dispatcher error")
+	}
+}
