@@ -73,6 +73,22 @@ func CalculateMonthlyBurnRate(amount float64, cycle string) float64 {
 	}
 }
 
+// IsValidReminderTime validates 24-hour HH:MM strings (00:00 through 23:59)
+func IsValidReminderTime(t string) bool {
+	trimmed := strings.TrimSpace(t)
+	if len(trimmed) != 5 || trimmed[2] != ':' {
+		return false
+	}
+	h1, h2 := trimmed[0], trimmed[1]
+	m1, m2 := trimmed[3], trimmed[4]
+	if h1 < '0' || h1 > '9' || h2 < '0' || h2 > '9' || m1 < '0' || m1 > '9' || m2 < '0' || m2 > '9' {
+		return false
+	}
+	hour := int(h1-'0')*10 + int(h2-'0')
+	minute := int(m1-'0')*10 + int(m2-'0')
+	return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+}
+
 type Subscription struct {
 	ID                 uuid.UUID `json:"id"`
 	UserID             uuid.UUID `json:"user_id"`
@@ -83,6 +99,7 @@ type Subscription struct {
 	BillingCycle       string    `json:"billing_cycle"`
 	NextBillingDate    time.Time `json:"next_billing_date"`
 	ReminderDaysBefore int32     `json:"reminder_days_before"`
+	ReminderTime       string    `json:"reminder_time"`
 	IsActive           bool      `json:"is_active"`
 	CreatedAt          time.Time `json:"created_at"`
 	UpdatedAt          time.Time `json:"updated_at"`
