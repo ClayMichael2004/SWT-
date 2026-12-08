@@ -71,8 +71,7 @@
         {
           "faceIDPermission": "Allow SWT to authenticate using Face ID or Fingerprint."
         }
-      ],
-      "expo-secure-store"
+      ]
     ],
     "extra": {
       "eas": {

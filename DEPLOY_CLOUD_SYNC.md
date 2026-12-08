@@ -88,19 +88,19 @@ Render's free plan sleeps after 15 minutes of inactivity. Since SWT checks cloud
 
 ## Step 5: Build the Mobile App With Cloud Sync Enabled
 
-Once your HTTPS API is live, bake `EXPO_PUBLIC_API_URL` directly into the production mobile build (no manual URL settings needed on users' phones):
+> **Important:** EAS Cloud builds run on Expo's servers, so terminal shell variables like `EXPO_PUBLIC_API_URL=... npm run build:apk` are **not** uploaded automatically. Always set `EXPO_PUBLIC_API_URL` in [`mobile/eas.json`](./mobile/eas.json) (`build.preview.env` / `build.production.env`) or via `npx eas env:create`.
+
+Once `EXPO_PUBLIC_API_URL` is set in [`mobile/eas.json`](./mobile/eas.json) (e.g. `https://swt-api-34g9.onrender.com`), build cleanly:
 
 ```bash
 cd mobile
 
 # Option A: Build a downloadable Android APK (Preview / Direct install)
-EXPO_PUBLIC_API_URL=https://<your-render-service>.onrender.com npm run build:apk
+npm run build:apk
 
 # Option B: Build Google Play App Bundle (.aab)
-EXPO_PUBLIC_API_URL=https://<your-render-service>.onrender.com npm run build:apk:prod
+npm run build:apk:prod
 ```
-
-*(Alternatively, save `EXPO_PUBLIC_API_URL` once in EAS Environment Variables for `preview` and `production` via `npx eas env:create`.)*
 
 ### Verify End-to-End Cloud Sync
 1. Install the built APK on your Android phone and create an account or sign in.
