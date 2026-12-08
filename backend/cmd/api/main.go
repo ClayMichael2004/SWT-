@@ -25,13 +25,20 @@ import (
 )
 
 func main() {
+	isRelease := os.Getenv("GIN_MODE") == "release"
+
 	dbURL := os.Getenv("DATABASE_URL")
 	if dbURL == "" {
+		if isRelease {
+			log.Fatal("FATAL: DATABASE_URL environment variable must be set in release mode")
+		}
 		dbURL = "postgres://postgres:postgres@localhost:5433/tracker_db?sslmode=disable"
+		log.Println("[SECURITY WARNING] Running with development fallback DATABASE_URL. Do NOT use in production!")
+	} else if isRelease && strings.Contains(dbURL, "sslmode=disable") {
+		log.Println("[SECURITY WARNING] DATABASE_URL in release mode has sslmode=disable. Production should enforce encrypted TLS transport (sslmode=require or verify-full)")
 	}
 
 	jwtSecret := os.Getenv("JWT_SECRET")
-	isRelease := os.Getenv("GIN_MODE") == "release"
 	if jwtSecret == "" {
 		if isRelease {
 			log.Fatal("FATAL: JWT_SECRET environment variable must be set in release mode")
@@ -77,13 +84,14 @@ func main() {
 	// Storage & Notifications
 	storageProvider := storage.NewStorageFromEnv()
 
-	var dispatcher notification.Dispatcher = notification.NewLoggerDispatcher()
-	if webhookURL := os.Getenv("NOTIFICATION_WEBHOOK_URL"); webhookURL != "" {
-		dispatcher = notification.NewMultiDispatcher(
-			notification.NewLoggerDispatcher(),
-			notification.NewWebhookDispatcher(webhookURL),
-		)
+	dispatchers := []notification.Dispatcher{
+		notification.NewLoggerDispatcher(),
+		notification.NewExpoPushDispatcher(os.Getenv("EXPO_PUSH_ENDPOINT"), os.Getenv("EXPO_ACCESS_TOKEN")),
 	}
+	if webhookURL := os.Getenv("NOTIFICATION_WEBHOOK_URL"); webhookURL != "" {
+		dispatchers = append(dispatchers, notification.NewWebhookDispatcher(webhookURL))
+	}
+	var dispatcher notification.Dispatcher = notification.NewMultiDispatcher(dispatchers...)
 
 	// Security & Services
 	queries := postgres.New(pool)
@@ -116,8 +124,16 @@ func main() {
 	}
 	router := gin.New()
 
-	// Defend against X-Forwarded-For IP spoofing: do not trust unverified reverse proxies
-	_ = router.SetTrustedProxies(nil)
+	// Defend against X-Forwarded-For IP spoofing: only trust explicitly configured reverse proxies
+	if trustedProxies := os.Getenv("TRUSTED_PROXIES"); trustedProxies != "" {
+		proxies := strings.Split(trustedProxies, ",")
+		for i := range proxies {
+			proxies[i] = strings.TrimSpace(proxies[i])
+		}
+		_ = router.SetTrustedProxies(proxies)
+	} else {
+		_ = router.SetTrustedProxies(nil)
+	}
 
 	router.Use(gin.Recovery())
 	router.Use(gin.Logger())
@@ -154,6 +170,7 @@ func main() {
 			auth.POST("/register", authHandler.Register)
 			auth.POST("/login", authHandler.Login)
 			auth.POST("/refresh", authHandler.Refresh)
+			auth.POST("/logout", authHandler.Logout)
 		}
 
 		// Protected Domain routes
@@ -161,6 +178,10 @@ func main() {
 		protected.Use(middleware.AuthMiddleware(secManager))
 		protected.Use(userRateLimiter.Middleware())
 		{
+			protected.POST("/auth/logout-all", authHandler.LogoutAll)
+			protected.POST("/auth/change-password", authHandler.ChangePassword)
+			protected.POST("/devices/push-token", authHandler.RegisterPushToken)
+			protected.DELETE("/devices/push-token", authHandler.UnregisterPushToken)
 			subHandler.RegisterRoutes(protected)
 			warrantyHandler.RegisterRoutes(protected)
 		}
@@ -195,7 +216,7 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("SubTrack & WarrantyVault API server listening on :%s\n", port)
+		log.Printf("SubTrack & Warranty (SWT) API server listening on :%s\n", port)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server listen failed: %v\n", err)
 		}
