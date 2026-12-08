@@ -3,6 +3,7 @@ package http
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	"swt-backend/internal/domain"
 	"swt-backend/internal/handler/http/middleware"
@@ -50,6 +51,8 @@ func (h *SubscriptionHandler) Create(c *gin.Context) {
 	if err != nil {
 		if errors.Is(err, domain.ErrInvalidBillingCycle) ||
 			errors.Is(err, domain.ErrInvalidCurrency) ||
+			errors.Is(err, domain.ErrInvalidAmount) ||
+			errors.Is(err, domain.ErrInvalidReminderTime) ||
 			errors.Is(err, domain.ErrEmptyRequiredField) {
 			response.BadRequest(c, err.Error())
 			return
@@ -65,6 +68,36 @@ func (h *SubscriptionHandler) List(c *gin.Context) {
 	userID, ok := middleware.GetUserIDFromContext(c)
 	if !ok {
 		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	limitStr := c.Query("limit")
+	offsetStr := c.Query("offset")
+	if limitStr != "" || offsetStr != "" {
+		limit := int32(50)
+		offset := int32(0)
+		if limitStr != "" {
+			parsedLimit, err := strconv.Atoi(limitStr)
+			if err != nil || parsedLimit <= 0 {
+				response.BadRequest(c, "Invalid limit parameter")
+				return
+			}
+			limit = int32(parsedLimit)
+		}
+		if offsetStr != "" {
+			parsedOffset, err := strconv.Atoi(offsetStr)
+			if err != nil || parsedOffset < 0 {
+				response.BadRequest(c, "Invalid offset parameter")
+				return
+			}
+			offset = int32(parsedOffset)
+		}
+		subs, err := h.subService.ListSubscriptionsByUserPaginated(c.Request.Context(), userID, limit, offset)
+		if err != nil {
+			response.Internal(c)
+			return
+		}
+		response.JSON(c, http.StatusOK, subs)
 		return
 	}
 
@@ -147,6 +180,8 @@ func (h *SubscriptionHandler) Update(c *gin.Context) {
 		}
 		if errors.Is(err, domain.ErrInvalidBillingCycle) ||
 			errors.Is(err, domain.ErrInvalidCurrency) ||
+			errors.Is(err, domain.ErrInvalidAmount) ||
+			errors.Is(err, domain.ErrInvalidReminderTime) ||
 			errors.Is(err, domain.ErrEmptyRequiredField) {
 			response.BadRequest(c, err.Error())
 			return

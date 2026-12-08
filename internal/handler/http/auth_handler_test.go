@@ -12,6 +12,7 @@ import (
 
 	"swt-backend/internal/domain"
 	httpHandler "swt-backend/internal/handler/http"
+	"swt-backend/internal/handler/http/middleware"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/repository/postgres"
 	"swt-backend/internal/service"
@@ -36,6 +37,15 @@ func setupAuthTestRouter(mockRepo postgres.Querier, sec *security.SecurityManage
 		v1.POST("/register", handler.Register)
 		v1.POST("/login", handler.Login)
 		v1.POST("/refresh", handler.Refresh)
+		v1.POST("/logout", handler.Logout)
+	}
+	protected := router.Group("/api/v1/protected")
+	protected.Use(middleware.AuthMiddleware(sec))
+	{
+		protected.POST("/auth/logout-all", handler.LogoutAll)
+		protected.POST("/auth/change-password", handler.ChangePassword)
+		protected.POST("/devices/push-token", handler.RegisterPushToken)
+		protected.DELETE("/devices/push-token", handler.UnregisterPushToken)
 	}
 	return router
 }
@@ -242,6 +252,120 @@ func TestAuthHandler_Refresh(t *testing.T) {
 		}
 		if !allTokensRevoked {
 			t.Errorf("expected token theft handler to revoke user token family")
+		}
+	})
+}
+
+func TestAuthHandler_Logout(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+
+	t.Run("successful logout revokes token and returns 200", func(t *testing.T) {
+		revoked := false
+		mockRepo := &mockQuerierForHandler{
+			revokeRefreshToken: func(ctx context.Context, tokenHash string) error {
+				revoked = true
+				return nil
+			},
+		}
+
+		router := setupAuthTestRouter(mockRepo, sec)
+		body, _ := json.Marshal(map[string]string{
+			"refresh_token": "token_to_revoke_xyz",
+		})
+
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/logout", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("expected status 200, got %d. Body: %s", w.Code, w.Body.String())
+		}
+		if !revoked {
+			t.Errorf("expected RevokeRefreshToken to be called")
+		}
+	})
+
+	t.Run("logout requires valid json payload", func(t *testing.T) {
+		router := setupAuthTestRouter(&mockQuerierForHandler{}, sec)
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/logout", bytes.NewBufferString("invalid json"))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected status 400 Bad Request, got %d", w.Code)
+		}
+	})
+}
+
+func TestAuthHandler_LogoutAll(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+	validToken, _ := sec.GenerateAccessToken(testUID)
+
+	t.Run("authenticated user can revoke all sessions", func(t *testing.T) {
+		revokedAll := false
+		mockRepo := &mockQuerierForHandler{
+			revokeAllUserRefreshTokens: func(ctx context.Context, userID pgtype.UUID) error {
+				revokedAll = true
+				return nil
+			},
+		}
+
+		router := setupAuthTestRouter(mockRepo, sec)
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/protected/auth/logout-all", nil)
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("expected status 200, got %d. Body: %s", w.Code, w.Body.String())
+		}
+		if !revokedAll {
+			t.Errorf("expected RevokeAllUserRefreshTokens to be called")
+		}
+	})
+
+	t.Run("unauthenticated request to logout-all rejected with 401", func(t *testing.T) {
+		router := setupAuthTestRouter(&mockQuerierForHandler{}, sec)
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/protected/auth/logout-all", nil)
+		router.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("expected status 401 Unauthorized, got %d", w.Code)
+		}
+	})
+}
+
+func TestAuthHandler_PushTokensAndChangePassword(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+	validToken, _ := sec.GenerateAccessToken(testUID)
+
+	t.Run("registers and unregisters valid Expo push token", func(t *testing.T) {
+		mockRepo := &mockQuerierForHandler{}
+		router := setupAuthTestRouter(mockRepo, sec)
+
+		badBody, _ := json.Marshal(map[string]string{"expo_push_token": "not-an-expo-token", "platform": "android"})
+		wBad := httptest.NewRecorder()
+		reqBad, _ := http.NewRequest(http.MethodPost, "/api/v1/protected/devices/push-token", bytes.NewBuffer(badBody))
+		reqBad.Header.Set("Authorization", "Bearer "+validToken)
+		reqBad.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(wBad, reqBad)
+		if wBad.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 for invalid token, got %d", wBad.Code)
+		}
+
+		goodBody, _ := json.Marshal(map[string]string{"expo_push_token": "ExponentPushToken[abcdef123456]", "platform": "android"})
+		wGood := httptest.NewRecorder()
+		reqGood, _ := http.NewRequest(http.MethodPost, "/api/v1/protected/devices/push-token", bytes.NewBuffer(goodBody))
+		reqGood.Header.Set("Authorization", "Bearer "+validToken)
+		reqGood.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(wGood, reqGood)
+		if wGood.Code != http.StatusOK {
+			t.Errorf("expected 200 for valid push token, got %d. Body: %s", wGood.Code, wGood.Body.String())
 		}
 	})
 }

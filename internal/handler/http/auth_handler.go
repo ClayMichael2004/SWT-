@@ -4,6 +4,9 @@ import (
 	"errors"
 	"net/http"
 
+	"swt-backend/internal/domain"
+	"swt-backend/internal/handler/http/middleware"
+	"swt-backend/internal/platform/security"
 	"swt-backend/internal/service"
 	"swt-backend/pkg/response"
 
@@ -31,6 +34,16 @@ type LoginRequest struct {
 
 type RefreshRequest struct {
 	RefreshToken string `json:"refresh_token" binding:"required,max=256"`
+}
+
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password" binding:"required,max=128"`
+	NewPassword     string `json:"new_password" binding:"required,min=8,max=128"`
+}
+
+type PushTokenRequest struct {
+	ExpoPushToken string `json:"expo_push_token" binding:"required,max=255"`
+	Platform      string `json:"platform" binding:"omitempty,max=16"`
 }
 
 func (h *AuthHandler) Register(c *gin.Context) {
@@ -90,4 +103,118 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 	}
 
 	response.JSON(c, http.StatusOK, tokens)
+}
+
+func (h *AuthHandler) Logout(c *gin.Context) {
+	var req RefreshRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	if err := h.authService.Logout(c.Request.Context(), req.RefreshToken); err != nil {
+		response.Unauthorized(c, "Failed to revoke token")
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{"logged_out": true})
+}
+
+func (h *AuthHandler) LogoutAll(c *gin.Context) {
+	userID, ok := middleware.GetUserIDFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	if err := h.authService.LogoutAll(c.Request.Context(), userID); err != nil {
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{"logged_out_all": true})
+}
+
+func (h *AuthHandler) ChangePassword(c *gin.Context) {
+	userID, ok := middleware.GetUserIDFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	var req ChangePasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	err := h.authService.ChangePassword(c.Request.Context(), userID, req.CurrentPassword, req.NewPassword)
+	if err != nil {
+		if errors.Is(err, service.ErrInvalidCredentials) {
+			response.Unauthorized(c, "Current password is incorrect")
+			return
+		}
+		if errors.Is(err, security.ErrPasswordTooShort) || errors.Is(err, security.ErrPasswordTooLong) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		if errors.Is(err, domain.ErrNotFound) {
+			response.NotFound(c, "User not found")
+			return
+		}
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{"password_updated": true})
+}
+
+func (h *AuthHandler) RegisterPushToken(c *gin.Context) {
+	userID, ok := middleware.GetUserIDFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	var req PushTokenRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	if err := h.authService.RegisterPushToken(c.Request.Context(), userID, req.ExpoPushToken, req.Platform); err != nil {
+		if errors.Is(err, domain.ErrInvalidPushToken) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{"registered": true})
+}
+
+func (h *AuthHandler) UnregisterPushToken(c *gin.Context) {
+	userID, ok := middleware.GetUserIDFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	var req PushTokenRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	if err := h.authService.UnregisterPushToken(c.Request.Context(), userID, req.ExpoPushToken); err != nil {
+		if errors.Is(err, domain.ErrInvalidPushToken) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{"unregistered": true})
 }
