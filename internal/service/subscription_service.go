@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ type CreateSubscriptionRequest struct {
 	BillingCycle       string    `json:"billing_cycle" binding:"required"`
 	NextBillingDate    time.Time `json:"next_billing_date"`
 	ReminderDaysBefore int32     `json:"reminder_days_before"`
+	ReminderTime       string    `json:"reminder_time"`
 }
 
 type UpdateSubscriptionRequest struct {
@@ -40,6 +42,7 @@ type UpdateSubscriptionRequest struct {
 	BillingCycle       *string    `json:"billing_cycle"`
 	NextBillingDate    *time.Time `json:"next_billing_date"`
 	ReminderDaysBefore *int32     `json:"reminder_days_before"`
+	ReminderTime       *string    `json:"reminder_time"`
 	IsActive           *bool      `json:"is_active"`
 }
 
@@ -60,8 +63,8 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, userID uui
 		return nil, domain.ErrEmptyRequiredField
 	}
 
-	if req.Amount <= 0 {
-		return nil, errors.New("amount must be greater than zero")
+	if req.Amount <= 0 || req.Amount > 1000000000.00 || math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) {
+		return nil, domain.ErrInvalidAmount
 	}
 
 	if !domain.IsValidBillingCycle(req.BillingCycle) {
@@ -86,6 +89,13 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, userID uui
 		req.ReminderDaysBefore = 3
 	}
 
+	req.ReminderTime = strings.TrimSpace(req.ReminderTime)
+	if req.ReminderTime == "" {
+		req.ReminderTime = "09:00"
+	} else if !domain.IsValidReminderTime(req.ReminderTime) {
+		return nil, domain.ErrInvalidReminderTime
+	}
+
 	sub, err := s.repo.CreateSubscription(ctx, postgres.CreateSubscriptionParams{
 		UserID:             domain.UUIDToPgtype(userID),
 		Name:               req.Name,
@@ -95,6 +105,7 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, userID uui
 		BillingCycle:       req.BillingCycle,
 		NextBillingDate:    domain.DateToPgtype(req.NextBillingDate),
 		ReminderDaysBefore: req.ReminderDaysBefore,
+		ReminderTime:       req.ReminderTime,
 	})
 	if err != nil {
 		return nil, err
@@ -131,6 +142,32 @@ func (s *SubscriptionService) ListSubscriptionsByUser(ctx context.Context, userI
 	return result, nil
 }
 
+func (s *SubscriptionService) ListSubscriptionsByUserPaginated(ctx context.Context, userID uuid.UUID, limit, offset int32) ([]domain.Subscription, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	subs, err := s.repo.ListSubscriptionsByUserPaginated(ctx, postgres.ListSubscriptionsByUserPaginatedParams{
+		UserID: domain.UUIDToPgtype(userID),
+		Limit:  limit,
+		Offset: offset,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]domain.Subscription, len(subs))
+	for i, sub := range subs {
+		result[i] = *mapSubscriptionFromDB(sub)
+	}
+	return result, nil
+}
+
 func (s *SubscriptionService) UpdateSubscription(ctx context.Context, userID, subID uuid.UUID, req UpdateSubscriptionRequest) (*domain.Subscription, error) {
 	params := postgres.UpdateSubscriptionParams{
 		ID:     domain.UUIDToPgtype(subID),
@@ -154,8 +191,8 @@ func (s *SubscriptionService) UpdateSubscription(ctx context.Context, userID, su
 	}
 
 	if req.Amount != nil {
-		if *req.Amount <= 0 {
-			return nil, errors.New("amount must be greater than zero")
+		if *req.Amount <= 0 || *req.Amount > 1000000000.00 || math.IsNaN(*req.Amount) || math.IsInf(*req.Amount, 0) {
+			return nil, domain.ErrInvalidAmount
 		}
 		params.Amount = domain.Float64ToNumeric(*req.Amount)
 	}
@@ -185,6 +222,16 @@ func (s *SubscriptionService) UpdateSubscription(ctx context.Context, userID, su
 			return nil, errors.New("reminder days cannot be negative")
 		}
 		params.ReminderDaysBefore = pgtype.Int4{Int32: *req.ReminderDaysBefore, Valid: true}
+	}
+
+	if req.ReminderTime != nil {
+		rt := strings.TrimSpace(*req.ReminderTime)
+		if rt == "" {
+			rt = "09:00"
+		} else if !domain.IsValidReminderTime(rt) {
+			return nil, domain.ErrInvalidReminderTime
+		}
+		params.ReminderTime = pgtype.Text{String: rt, Valid: true}
 	}
 
 	if req.IsActive != nil {
@@ -252,6 +299,10 @@ func (s *SubscriptionService) CalculateSummary(subs []domain.Subscription) Subsc
 }
 
 func mapSubscriptionFromDB(sub postgres.Subscription) *domain.Subscription {
+	reminderTime := sub.ReminderTime
+	if reminderTime == "" {
+		reminderTime = "09:00"
+	}
 	return &domain.Subscription{
 		ID:                 domain.PgtypeToUUID(sub.ID),
 		UserID:             domain.PgtypeToUUID(sub.UserID),
@@ -262,6 +313,7 @@ func mapSubscriptionFromDB(sub postgres.Subscription) *domain.Subscription {
 		BillingCycle:       sub.BillingCycle,
 		NextBillingDate:    domain.PgtypeToDate(sub.NextBillingDate),
 		ReminderDaysBefore: sub.ReminderDaysBefore,
+		ReminderTime:       reminderTime,
 		IsActive:           sub.IsActive,
 		CreatedAt:          domain.PgtypeToTimestamptz(sub.CreatedAt),
 		UpdatedAt:          domain.PgtypeToTimestamptz(sub.UpdatedAt),

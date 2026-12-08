@@ -159,6 +159,71 @@ func TestWarrantyService_Update(t *testing.T) {
 		}
 	})
 
+	t.Run("clears optional text fields to NULL on empty string update", func(t *testing.T) {
+		var captured postgres.UpdateWarrantyParams
+		mockRepo := &MockQuerier{
+			GetWarrantyByIDFunc: func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error) {
+				return postgres.Warranty{
+					ID:           arg.ID,
+					UserID:       arg.UserID,
+					ItemName:     "Monitor",
+					Brand:        domain.TextToPgtype("Dell"),
+					Notes:        domain.TextToPgtype("Old notes"),
+					PurchaseDate: domain.DateToPgtype(purchaseDate),
+					ExpiryDate:   domain.DateToPgtype(expiryDate),
+				}, nil
+			},
+			UpdateWarrantyFunc: func(ctx context.Context, arg postgres.UpdateWarrantyParams) (postgres.Warranty, error) {
+				captured = arg
+				return postgres.Warranty{
+					ID:                 arg.ID,
+					UserID:             arg.UserID,
+					ItemName:           "Monitor",
+					ReminderDaysBefore: 30,
+					ReminderTime:       "09:00",
+				}, nil
+			},
+		}
+
+		empty := ""
+		svc := service.NewWarrantyService(mockRepo, nil)
+		_, err := svc.UpdateWarranty(context.Background(), testUID, wID, service.UpdateWarrantyRequest{
+			Brand: &empty,
+			Notes: &empty,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !captured.SetBrand || captured.Brand.Valid {
+			t.Errorf("expected SetBrand=true and Brand.Valid=false (NULL), got %+v", captured)
+		}
+		if !captured.SetNotes || captured.Notes.Valid {
+			t.Errorf("expected SetNotes=true and Notes.Valid=false (NULL), got %+v", captured)
+		}
+	})
+
+	t.Run("rejects unsafe support_url or invalid reminder_time", func(t *testing.T) {
+		svc := service.NewWarrantyService(&MockQuerier{}, nil)
+		_, err := svc.CreateWarranty(context.Background(), testUID, service.CreateWarrantyRequest{
+			ItemName:     "Router",
+			PurchaseDate: purchaseDate,
+			ExpiryDate:   expiryDate,
+			SupportURL:   "javascript:alert(1)",
+		})
+		if err != domain.ErrInvalidSupportURL {
+			t.Errorf("expected ErrInvalidSupportURL, got %v", err)
+		}
+		_, err = svc.CreateWarranty(context.Background(), testUID, service.CreateWarrantyRequest{
+			ItemName:     "Router",
+			PurchaseDate: purchaseDate,
+			ExpiryDate:   expiryDate,
+			ReminderTime: "25:99",
+		})
+		if err != domain.ErrInvalidReminderTime {
+			t.Errorf("expected ErrInvalidReminderTime, got %v", err)
+		}
+	})
+
 	t.Run("rejects update with invalid date ordering", func(t *testing.T) {
 		invalidExpiry := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC) // Before purchase 2025!
 		mockRepo := &MockQuerier{

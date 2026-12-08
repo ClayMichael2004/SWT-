@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -29,25 +31,35 @@ func NewWarrantyService(repo postgres.Querier, storageProvider storage.StoragePr
 }
 
 type CreateWarrantyRequest struct {
-	ItemName       string    `json:"item_name" binding:"required,max=150"`
-	Brand          string    `json:"brand,omitempty" binding:"max=100"`
-	SerialNumber   string    `json:"serial_number,omitempty" binding:"max=100"`
-	PurchaseDate   time.Time `json:"purchase_date" binding:"required"`
-	ExpiryDate     time.Time `json:"expiry_date" binding:"required"`
-	ReceiptURL     string    `json:"receipt_url,omitempty"`
-	SupportContact string    `json:"support_contact,omitempty"`
-	Notes          string    `json:"notes,omitempty"`
+	ItemName           string    `json:"item_name" binding:"required,max=150"`
+	Brand              string    `json:"brand,omitempty" binding:"max=100"`
+	Model              string    `json:"model,omitempty" binding:"max=120"`
+	SerialNumber       string    `json:"serial_number,omitempty" binding:"max=100"`
+	Price              float64   `json:"price,omitempty"`
+	PurchaseDate       time.Time `json:"purchase_date" binding:"required"`
+	ExpiryDate         time.Time `json:"expiry_date" binding:"required"`
+	ReminderDaysBefore int32     `json:"reminder_days_before,omitempty"`
+	ReminderTime       string    `json:"reminder_time,omitempty"`
+	ReceiptURL         string    `json:"receipt_url,omitempty"`
+	SupportContact     string    `json:"support_contact,omitempty"`
+	SupportURL         string    `json:"support_url,omitempty"`
+	Notes              string    `json:"notes,omitempty"`
 }
 
 type UpdateWarrantyRequest struct {
-	ItemName       *string    `json:"item_name"`
-	Brand          *string    `json:"brand"`
-	SerialNumber   *string    `json:"serial_number"`
-	PurchaseDate   *time.Time `json:"purchase_date"`
-	ExpiryDate     *time.Time `json:"expiry_date"`
-	ReceiptURL     *string    `json:"receipt_url"`
-	SupportContact *string    `json:"support_contact"`
-	Notes          *string    `json:"notes"`
+	ItemName           *string    `json:"item_name"`
+	Brand              *string    `json:"brand"`
+	Model              *string    `json:"model"`
+	SerialNumber       *string    `json:"serial_number"`
+	Price              *float64   `json:"price"`
+	PurchaseDate       *time.Time `json:"purchase_date"`
+	ExpiryDate         *time.Time `json:"expiry_date"`
+	ReminderDaysBefore *int32     `json:"reminder_days_before"`
+	ReminderTime       *string    `json:"reminder_time"`
+	ReceiptURL         *string    `json:"receipt_url"`
+	SupportContact     *string    `json:"support_contact"`
+	SupportURL         *string    `json:"support_url"`
+	Notes              *string    `json:"notes"`
 }
 
 type PresignedUploadResponse struct {
@@ -67,16 +79,51 @@ func (s *WarrantyService) CreateWarranty(ctx context.Context, userID uuid.UUID, 
 		return nil, err
 	}
 
+	if req.Price < 0 || req.Price > 1000000000.00 || math.IsNaN(req.Price) || math.IsInf(req.Price, 0) {
+		return nil, domain.ErrInvalidPrice
+	}
+	if len(req.Model) > 120 {
+		return nil, domain.ErrInvalidInput
+	}
+	if err := domain.ValidateReceiptURL(req.ReceiptURL); err != nil {
+		return nil, err
+	}
+	if err := domain.ValidateSupportURL(req.SupportURL); err != nil {
+		return nil, err
+	}
+	if len(req.SupportContact) > 255 {
+		return nil, domain.ErrInvalidInput
+	}
+	if len(req.Notes) > 5000 {
+		return nil, domain.ErrInvalidInput
+	}
+	if req.ReminderDaysBefore <= 0 {
+		req.ReminderDaysBefore = 30
+	} else if req.ReminderDaysBefore > 365 {
+		req.ReminderDaysBefore = 365
+	}
+	req.ReminderTime = strings.TrimSpace(req.ReminderTime)
+	if req.ReminderTime == "" {
+		req.ReminderTime = "09:00"
+	} else if !domain.IsValidReminderTime(req.ReminderTime) {
+		return nil, domain.ErrInvalidReminderTime
+	}
+
 	w, err := s.repo.CreateWarranty(ctx, postgres.CreateWarrantyParams{
-		UserID:         domain.UUIDToPgtype(userID),
-		ItemName:       req.ItemName,
-		Brand:          domain.TextToPgtype(req.Brand),
-		SerialNumber:   domain.TextToPgtype(req.SerialNumber),
-		PurchaseDate:   domain.DateToPgtype(req.PurchaseDate),
-		ExpiryDate:     domain.DateToPgtype(req.ExpiryDate),
-		ReceiptUrl:     domain.TextToPgtype(req.ReceiptURL),
-		SupportContact: domain.TextToPgtype(req.SupportContact),
-		Notes:          domain.TextToPgtype(req.Notes),
+		UserID:             domain.UUIDToPgtype(userID),
+		ItemName:           req.ItemName,
+		Brand:              domain.TextToPgtype(req.Brand),
+		SerialNumber:       domain.TextToPgtype(req.SerialNumber),
+		Model:              domain.TextToPgtype(req.Model),
+		Price:              domain.Float64ToNumeric(req.Price),
+		PurchaseDate:       domain.DateToPgtype(req.PurchaseDate),
+		ExpiryDate:         domain.DateToPgtype(req.ExpiryDate),
+		ReminderDaysBefore: req.ReminderDaysBefore,
+		ReminderTime:       req.ReminderTime,
+		ReceiptUrl:         domain.TextToPgtype(req.ReceiptURL),
+		SupportContact:     domain.TextToPgtype(req.SupportContact),
+		SupportUrl:         domain.TextToPgtype(req.SupportURL),
+		Notes:              domain.TextToPgtype(req.Notes),
 	})
 	if err != nil {
 		return nil, err
@@ -102,6 +149,32 @@ func (s *WarrantyService) GetWarrantyByID(ctx context.Context, userID, warrantyI
 
 func (s *WarrantyService) ListWarrantiesByUser(ctx context.Context, userID uuid.UUID) ([]domain.Warranty, error) {
 	warranties, err := s.repo.ListWarrantiesByUser(ctx, domain.UUIDToPgtype(userID))
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]domain.Warranty, len(warranties))
+	for i, w := range warranties {
+		result[i] = *mapWarrantyFromDB(w)
+	}
+	return result, nil
+}
+
+func (s *WarrantyService) ListWarrantiesByUserPaginated(ctx context.Context, userID uuid.UUID, limit, offset int32) ([]domain.Warranty, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	warranties, err := s.repo.ListWarrantiesByUserPaginated(ctx, postgres.ListWarrantiesByUserPaginatedParams{
+		UserID: domain.UUIDToPgtype(userID),
+		Limit:  limit,
+		Offset: offset,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -146,11 +219,34 @@ func (s *WarrantyService) UpdateWarranty(ctx context.Context, userID, warrantyID
 	}
 
 	if req.Brand != nil {
+		if len(*req.Brand) > 100 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.SetBrand = true
 		params.Brand = domain.TextToPgtype(*req.Brand)
 	}
 
+	if req.Model != nil {
+		if len(*req.Model) > 120 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.SetModel = true
+		params.Model = domain.TextToPgtype(*req.Model)
+	}
+
 	if req.SerialNumber != nil {
+		if len(*req.SerialNumber) > 100 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.SetSerialNumber = true
 		params.SerialNumber = domain.TextToPgtype(*req.SerialNumber)
+	}
+
+	if req.Price != nil {
+		if *req.Price < 0 || *req.Price > 1000000000.00 || math.IsNaN(*req.Price) || math.IsInf(*req.Price, 0) {
+			return nil, domain.ErrInvalidPrice
+		}
+		params.Price = domain.Float64ToNumeric(*req.Price)
 	}
 
 	if req.PurchaseDate != nil {
@@ -161,15 +257,52 @@ func (s *WarrantyService) UpdateWarranty(ctx context.Context, userID, warrantyID
 		params.ExpiryDate = domain.DateToPgtype(*req.ExpiryDate)
 	}
 
+	if req.ReminderDaysBefore != nil {
+		if *req.ReminderDaysBefore < 0 || *req.ReminderDaysBefore > 365 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.ReminderDaysBefore = pgtype.Int4{Int32: *req.ReminderDaysBefore, Valid: true}
+	}
+
+	if req.ReminderTime != nil {
+		rt := strings.TrimSpace(*req.ReminderTime)
+		if rt == "" {
+			rt = "09:00"
+		} else if !domain.IsValidReminderTime(rt) {
+			return nil, domain.ErrInvalidReminderTime
+		}
+		params.ReminderTime = pgtype.Text{String: rt, Valid: true}
+	}
+
 	if req.ReceiptURL != nil {
+		if err := domain.ValidateReceiptURL(*req.ReceiptURL); err != nil {
+			return nil, err
+		}
+		params.SetReceiptUrl = true
 		params.ReceiptUrl = domain.TextToPgtype(*req.ReceiptURL)
 	}
 
 	if req.SupportContact != nil {
+		if len(*req.SupportContact) > 255 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.SetSupportContact = true
 		params.SupportContact = domain.TextToPgtype(*req.SupportContact)
 	}
 
+	if req.SupportURL != nil {
+		if err := domain.ValidateSupportURL(*req.SupportURL); err != nil {
+			return nil, err
+		}
+		params.SetSupportUrl = true
+		params.SupportUrl = domain.TextToPgtype(*req.SupportURL)
+	}
+
 	if req.Notes != nil {
+		if len(*req.Notes) > 5000 {
+			return nil, domain.ErrInvalidInput
+		}
+		params.SetNotes = true
 		params.Notes = domain.TextToPgtype(*req.Notes)
 	}
 
@@ -207,10 +340,18 @@ func (s *WarrantyService) DeleteWarranty(ctx context.Context, userID, warrantyID
 		if strings.Contains(existing.ReceiptURL, expectedPrefix) {
 			idx := strings.Index(existing.ReceiptURL, expectedPrefix)
 			key := existing.ReceiptURL[idx:]
+			// Strip query parameters or fragments
+			if qIdx := strings.IndexAny(key, "?#"); qIdx != -1 {
+				key = key[:qIdx]
+			}
 			// Ensure no path traversal and strictly scoped to tenant folder
 			if !strings.Contains(key, "..") && strings.HasPrefix(key, expectedPrefix) {
 				go func(storageKey string) {
-					_ = s.storage.DeleteObject(context.Background(), storageKey)
+					delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					defer cancel()
+					if err := s.storage.DeleteObject(delCtx, storageKey); err != nil {
+						log.Printf("[STORAGE WARN] Failed to delete receipt object %q: %v", storageKey, err)
+					}
 				}(key)
 			}
 		}
@@ -277,18 +418,31 @@ func (s *WarrantyService) GetExpiringWarranties(ctx context.Context, daysAhead i
 }
 
 func mapWarrantyFromDB(w postgres.Warranty) *domain.Warranty {
+	reminderDays := w.ReminderDaysBefore
+	if reminderDays < 0 {
+		reminderDays = 30
+	}
+	reminderTime := w.ReminderTime
+	if reminderTime == "" {
+		reminderTime = "09:00"
+	}
 	return &domain.Warranty{
-		ID:             domain.PgtypeToUUID(w.ID),
-		UserID:         domain.PgtypeToUUID(w.UserID),
-		ItemName:       w.ItemName,
-		Brand:          domain.PgtypeToText(w.Brand),
-		SerialNumber:   domain.PgtypeToText(w.SerialNumber),
-		PurchaseDate:   domain.PgtypeToDate(w.PurchaseDate),
-		ExpiryDate:     domain.PgtypeToDate(w.ExpiryDate),
-		ReceiptURL:     domain.PgtypeToText(w.ReceiptUrl),
-		SupportContact: domain.PgtypeToText(w.SupportContact),
-		Notes:          domain.PgtypeToText(w.Notes),
-		CreatedAt:      domain.PgtypeToTimestamptz(w.CreatedAt),
-		UpdatedAt:      domain.PgtypeToTimestamptz(w.UpdatedAt),
+		ID:                 domain.PgtypeToUUID(w.ID),
+		UserID:             domain.PgtypeToUUID(w.UserID),
+		ItemName:           w.ItemName,
+		Brand:              domain.PgtypeToText(w.Brand),
+		Model:              domain.PgtypeToText(w.Model),
+		SerialNumber:       domain.PgtypeToText(w.SerialNumber),
+		Price:              domain.NumericToFloat64(w.Price),
+		PurchaseDate:       domain.PgtypeToDate(w.PurchaseDate),
+		ExpiryDate:         domain.PgtypeToDate(w.ExpiryDate),
+		ReminderDaysBefore: reminderDays,
+		ReminderTime:       reminderTime,
+		ReceiptURL:         domain.PgtypeToText(w.ReceiptUrl),
+		SupportContact:     domain.PgtypeToText(w.SupportContact),
+		SupportURL:         domain.PgtypeToText(w.SupportUrl),
+		Notes:              domain.PgtypeToText(w.Notes),
+		CreatedAt:          domain.PgtypeToTimestamptz(w.CreatedAt),
+		UpdatedAt:          domain.PgtypeToTimestamptz(w.UpdatedAt),
 	}
 }

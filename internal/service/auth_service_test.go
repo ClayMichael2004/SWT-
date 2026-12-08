@@ -212,3 +212,113 @@ func TestAuthService_RefreshToken(t *testing.T) {
 		}
 	})
 }
+
+func TestAuthService_Logout(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+
+	t.Run("successfully revokes refresh token on logout", func(t *testing.T) {
+		revoked := false
+		mockRepo := &MockQuerier{
+			RevokeRefreshTokenFunc: func(ctx context.Context, tokenHash string) error {
+				revoked = true
+				return nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec)
+		err := svc.Logout(context.Background(), "valid_refresh_token_to_revoke")
+		if err != nil {
+			t.Fatalf("unexpected error on logout: %v", err)
+		}
+		if !revoked {
+			t.Errorf("expected RevokeRefreshToken to be called")
+		}
+	})
+
+	t.Run("fails on empty refresh token", func(t *testing.T) {
+		svc := service.NewAuthService(&MockQuerier{}, sec)
+		err := svc.Logout(context.Background(), "   ")
+		if err != service.ErrInvalidRefreshToken {
+			t.Errorf("expected ErrInvalidRefreshToken, got %v", err)
+		}
+	})
+
+	t.Run("successfully revokes all user tokens on LogoutAll", func(t *testing.T) {
+		revokedAll := false
+		mockRepo := &MockQuerier{
+			RevokeAllUserRefreshTokensFunc: func(ctx context.Context, userID pgtype.UUID) error {
+				revokedAll = true
+				return nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec)
+		err := svc.LogoutAll(context.Background(), testUID)
+		if err != nil {
+			t.Fatalf("unexpected error on LogoutAll: %v", err)
+		}
+		if !revokedAll {
+			t.Errorf("expected RevokeAllUserRefreshTokens to be called")
+		}
+	})
+
+	t.Run("LogoutAll fails on nil UUID", func(t *testing.T) {
+		svc := service.NewAuthService(&MockQuerier{}, sec)
+		err := svc.LogoutAll(context.Background(), uuid.Nil)
+		if err == nil {
+			t.Errorf("expected error on nil UUID")
+		}
+	})
+
+	t.Run("ChangePassword verifies current password, updates hash, and revokes tokens", func(t *testing.T) {
+		oldPass := "OldSecret123!"
+		oldHash, _ := sec.HashPassword(oldPass)
+		passwordUpdated := false
+		tokensRevoked := false
+		var savedHash string
+
+		mockRepo := &MockQuerier{
+			GetUserAuthByIDFunc: func(ctx context.Context, id pgtype.UUID) (postgres.User, error) {
+				return postgres.User{
+					ID:           id,
+					Email:        "user@example.com",
+					PasswordHash: oldHash,
+				}, nil
+			},
+			UpdateUserPasswordFunc: func(ctx context.Context, arg postgres.UpdateUserPasswordParams) error {
+				passwordUpdated = true
+				savedHash = arg.PasswordHash
+				return nil
+			},
+			RevokeAllUserRefreshTokensFunc: func(ctx context.Context, userID pgtype.UUID) error {
+				tokensRevoked = true
+				return nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec)
+		if err := svc.ChangePassword(context.Background(), testUID, "WrongCurrent!", "NewSecret123!"); err != service.ErrInvalidCredentials {
+			t.Fatalf("expected ErrInvalidCredentials, got %v", err)
+		}
+		if err := svc.ChangePassword(context.Background(), testUID, oldPass, "NewSecret123!"); err != nil {
+			t.Fatalf("unexpected error on ChangePassword: %v", err)
+		}
+		if !passwordUpdated || !tokensRevoked {
+			t.Errorf("expected password update and refresh token revocation")
+		}
+		if err := sec.VerifyPassword("NewSecret123!", savedHash); err != nil {
+			t.Errorf("new password hash did not verify: %v", err)
+		}
+	})
+
+	t.Run("RegisterPushToken validates Expo token format", func(t *testing.T) {
+		svc := service.NewAuthService(&MockQuerier{}, sec)
+		if err := svc.RegisterPushToken(context.Background(), testUID, "invalid-token", "android"); err != domain.ErrInvalidPushToken {
+			t.Errorf("expected ErrInvalidPushToken, got %v", err)
+		}
+		if err := svc.RegisterPushToken(context.Background(), testUID, "ExponentPushToken[valid1234567890]", "android"); err != nil {
+			t.Errorf("expected valid token to succeed, got %v", err)
+		}
+	})
+}

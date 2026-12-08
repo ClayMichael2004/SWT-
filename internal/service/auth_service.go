@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/mail"
 	"strings"
 	"time"
 
+	"swt-backend/internal/domain"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/repository/postgres"
 
@@ -53,6 +55,17 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		return nil, errors.New("email cannot be empty")
 	}
 
+	if _, err := mail.ParseAddress(email); err != nil || !strings.Contains(email, "@") {
+		return nil, errors.New("invalid email address format")
+	}
+
+	if len(password) < 8 {
+		return nil, security.ErrPasswordTooShort
+	}
+	if len(password) > 128 {
+		return nil, security.ErrPasswordTooLong
+	}
+
 	if currency == "" {
 		currency = "USD"
 	}
@@ -77,6 +90,9 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		Currency:     currency,
 	})
 	if err != nil {
+		if strings.Contains(err.Error(), "duplicate key") || strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "unique") {
+			return nil, ErrUserAlreadyExists
+		}
 		return nil, err
 	}
 
@@ -121,6 +137,11 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthT
 }
 
 func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken string) (*AuthTokens, error) {
+	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
+	if rawRefreshToken == "" || len(rawRefreshToken) > 512 {
+		return nil, ErrInvalidRefreshToken
+	}
+
 	tokenHash := hashToken(rawRefreshToken)
 
 	// Atomic rotation: atomically revoke if active and not expired
@@ -139,6 +160,99 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken string) 
 	}
 
 	return nil, ErrInvalidRefreshToken
+}
+
+// Logout revokes a single refresh token session
+func (s *AuthService) Logout(ctx context.Context, rawRefreshToken string) error {
+	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
+	if rawRefreshToken == "" {
+		return ErrInvalidRefreshToken
+	}
+	tokenHash := hashToken(rawRefreshToken)
+	return s.repo.RevokeRefreshToken(ctx, tokenHash)
+}
+
+// LogoutAll revokes all active refresh tokens for a user (e.g. password reset or global sign-out)
+func (s *AuthService) LogoutAll(ctx context.Context, userID uuid.UUID) error {
+	if userID == uuid.Nil {
+		return errors.New("invalid user ID")
+	}
+	return s.repo.RevokeAllUserRefreshTokens(ctx, domain.UUIDToPgtype(userID))
+}
+
+// ChangePassword verifies current credentials, hashes the new password with Argon2id, updates the user, and revokes all active refresh tokens.
+func (s *AuthService) ChangePassword(ctx context.Context, userID uuid.UUID, currentPassword, newPassword string) error {
+	if userID == uuid.Nil {
+		return domain.ErrUnauthorized
+	}
+	if len(newPassword) < 8 {
+		return security.ErrPasswordTooShort
+	}
+	if len(newPassword) > 128 {
+		return security.ErrPasswordTooLong
+	}
+
+	user, err := s.repo.GetUserAuthByID(ctx, domain.UUIDToPgtype(userID))
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
+		return err
+	}
+
+	if err := s.secManager.VerifyPassword(currentPassword, user.PasswordHash); err != nil {
+		return ErrInvalidCredentials
+	}
+
+	newHash, err := s.secManager.HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+
+	if err := s.repo.UpdateUserPassword(ctx, postgres.UpdateUserPasswordParams{
+		ID:           domain.UUIDToPgtype(userID),
+		PasswordHash: newHash,
+	}); err != nil {
+		return err
+	}
+
+	return s.repo.RevokeAllUserRefreshTokens(ctx, domain.UUIDToPgtype(userID))
+}
+
+// RegisterPushToken stores or reassigns an Expo push token for the authenticated user.
+func (s *AuthService) RegisterPushToken(ctx context.Context, userID uuid.UUID, expoPushToken, platform string) error {
+	if userID == uuid.Nil {
+		return domain.ErrUnauthorized
+	}
+	token := strings.TrimSpace(expoPushToken)
+	if !domain.IsValidExpoPushToken(token) {
+		return domain.ErrInvalidPushToken
+	}
+	p := strings.ToLower(strings.TrimSpace(platform))
+	if p != "ios" && p != "android" {
+		p = "android"
+	}
+	_, err := s.repo.UpsertUserPushToken(ctx, postgres.UpsertUserPushTokenParams{
+		UserID:        domain.UUIDToPgtype(userID),
+		ExpoPushToken: token,
+		Platform:      p,
+	})
+	return err
+}
+
+// UnregisterPushToken removes an Expo push token owned by the authenticated user.
+func (s *AuthService) UnregisterPushToken(ctx context.Context, userID uuid.UUID, expoPushToken string) error {
+	if userID == uuid.Nil {
+		return domain.ErrUnauthorized
+	}
+	token := strings.TrimSpace(expoPushToken)
+	if token == "" {
+		return domain.ErrInvalidPushToken
+	}
+	return s.repo.DeleteUserPushToken(ctx, postgres.DeleteUserPushTokenParams{
+		UserID:        domain.UUIDToPgtype(userID),
+		ExpoPushToken: token,
+	})
 }
 
 func (s *AuthService) issueTokenPair(ctx context.Context, userID uuid.UUID) (*AuthTokens, error) {
