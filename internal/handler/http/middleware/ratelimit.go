@@ -2,7 +2,9 @@ package middleware
 
 import (
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -10,6 +12,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 )
+
+const maxTrackedClients = 50000
 
 type clientBucket struct {
 	tokens     float64
@@ -71,6 +75,18 @@ func (rl *RateLimiter) Allow(key string) (bool, float64) {
 	now := time.Now()
 	bucket, exists := rl.clients[key]
 	if !exists {
+		// Cap maximum in-memory client buckets to prevent memory exhaustion DoS (CWE-400)
+		if len(rl.clients) >= maxTrackedClients {
+			for k, b := range rl.clients {
+				if now.Sub(b.lastRefill) > 5*time.Minute {
+					delete(rl.clients, k)
+				}
+				if len(rl.clients) < maxTrackedClients {
+					break
+				}
+			}
+		}
+
 		rl.clients[key] = &clientBucket{
 			tokens:     rl.burst - 1,
 			lastRefill: now,
@@ -94,6 +110,21 @@ func (rl *RateLimiter) Allow(key string) (bool, float64) {
 	return false, 0
 }
 
+func (rl *RateLimiter) RetryAfterSeconds(remainingTokens float64) int {
+	if rl.rate <= 0 {
+		return 1
+	}
+	needed := 1.0 - remainingTokens
+	if needed <= 0 {
+		return 1
+	}
+	secs := int(math.Ceil(needed / rl.rate))
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
 // Middleware returns a Gin HandlerFunc enforcing rate limiting per UserID or IP
 func (rl *RateLimiter) Middleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -107,7 +138,7 @@ func (rl *RateLimiter) Middleware() gin.HandlerFunc {
 		c.Header("X-RateLimit-Remaining", fmt.Sprintf("%.0f", remaining))
 
 		if !allowed {
-			c.Header("Retry-After", "1")
+			c.Header("Retry-After", strconv.Itoa(rl.RetryAfterSeconds(remaining)))
 			response.ErrorJSON(c, http.StatusTooManyRequests, "RATE_LIMIT_EXCEEDED", "Too many requests. Please slow down.")
 			return
 		}
