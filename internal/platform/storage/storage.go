@@ -30,37 +30,27 @@ type Config struct {
 	PublicBaseURL string
 }
 
-// NewStorageFromEnv initializes S3/R2 provider if configured, or falls back to Mock provider for local dev.
+// firstNonEmptyEnv returns the first set non-empty environment variable value.
+func firstNonEmptyEnv(keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// NewStorageFromEnv initializes S3/R2/B2 provider if configured, or falls back to Mock provider for local dev.
 func NewStorageFromEnv() StorageProvider {
-	bucket := os.Getenv("STORAGE_BUCKET")
-	if bucket == "" {
-		bucket = os.Getenv("S3_BUCKET")
-	}
-
-	endpoint := os.Getenv("STORAGE_ENDPOINT")
-	if endpoint == "" {
-		endpoint = os.Getenv("S3_ENDPOINT")
-	}
-
-	region := os.Getenv("STORAGE_REGION")
-	if region == "" {
-		region = os.Getenv("AWS_REGION")
-	}
+	bucket := firstNonEmptyEnv("STORAGE_BUCKET", "S3_BUCKET")
+	endpoint := firstNonEmptyEnv("STORAGE_ENDPOINT", "S3_ENDPOINT")
+	region := firstNonEmptyEnv("STORAGE_REGION", "S3_REGION", "AWS_REGION")
 	if region == "" {
 		region = "auto"
 	}
-
-	accessKey := os.Getenv("STORAGE_ACCESS_KEY")
-	if accessKey == "" {
-		accessKey = os.Getenv("AWS_ACCESS_KEY_ID")
-	}
-
-	secretKey := os.Getenv("STORAGE_SECRET_KEY")
-	if secretKey == "" {
-		secretKey = os.Getenv("AWS_SECRET_ACCESS_KEY")
-	}
-
-	publicBaseURL := os.Getenv("STORAGE_PUBLIC_URL")
+	accessKey := firstNonEmptyEnv("STORAGE_ACCESS_KEY", "S3_ACCESS_KEY", "AWS_ACCESS_KEY_ID")
+	secretKey := firstNonEmptyEnv("STORAGE_SECRET_KEY", "S3_SECRET_KEY", "AWS_SECRET_ACCESS_KEY")
+	publicBaseURL := firstNonEmptyEnv("STORAGE_PUBLIC_URL", "S3_PUBLIC_BASE_URL")
 
 	if bucket != "" && accessKey != "" && secretKey != "" {
 		return NewS3StorageProvider(Config{
