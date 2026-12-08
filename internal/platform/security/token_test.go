@@ -39,6 +39,15 @@ func TestPasswordHashingAndVerification(t *testing.T) {
 		t.Errorf("VerifyPassword with malformed hash: want ErrHashMismatch, got %v", err)
 	}
 
+	// Verify minimum password length rejection (< 8 characters)
+	tooShortPassword := "Pass1!"
+	if _, err := sm.HashPassword(tooShortPassword); err != security.ErrPasswordTooShort {
+		t.Errorf("HashPassword with < 8 chars: want ErrPasswordTooShort, got %v", err)
+	}
+	if err := sm.VerifyPassword(tooShortPassword, hash); err != security.ErrPasswordTooShort {
+		t.Errorf("VerifyPassword with < 8 chars: want ErrPasswordTooShort, got %v", err)
+	}
+
 	// Verify maximum password length rejection (mitigates DoS via huge password hashing)
 	tooLongPassword := strings.Repeat("A", 129)
 	if _, err := sm.HashPassword(tooLongPassword); err != security.ErrPasswordTooLong {
@@ -52,6 +61,11 @@ func TestPasswordHashingAndVerification(t *testing.T) {
 func TestAccessTokenGenerationAndVerification(t *testing.T) {
 	secret := "test-jwt-secret-key-minimum-32-chars-long"
 	sm := security.NewSecurityManager(secret, 15*time.Minute)
+
+	// Reject nil UUID on generation
+	if _, err := sm.GenerateAccessToken(uuid.Nil); err == nil {
+		t.Errorf("expected error when generating token for nil UUID")
+	}
 
 	userID := uuid.New()
 
@@ -67,6 +81,9 @@ func TestAccessTokenGenerationAndVerification(t *testing.T) {
 
 	if claims.UserID != userID {
 		t.Errorf("VerifyAccessToken UserID mismatch: got %v, want %v", claims.UserID, userID)
+	}
+	if claims.ID == "" {
+		t.Errorf("expected unique JTI on claims, got empty string")
 	}
 
 	// Verify with different secret

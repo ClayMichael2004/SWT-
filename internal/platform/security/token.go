@@ -15,13 +15,15 @@ import (
 )
 
 var (
-	ErrInvalidToken = errors.New("invalid or expired token")
-	ErrHashMismatch = errors.New("hash and password do not match")
-	ErrPasswordTooLong = errors.New("password exceeds maximum allowed length of 128 characters")
+	ErrInvalidToken     = errors.New("invalid or expired token")
+	ErrHashMismatch     = errors.New("hash and password do not match")
+	ErrPasswordTooLong  = errors.New("password exceeds maximum allowed length of 128 characters")
+	ErrPasswordTooShort = errors.New("password must be at least 8 characters long")
 )
 
 const (
-	tokenIssuer = "swt-api"
+	tokenIssuer    = "swt-api"
+	minPasswordLen = 8
 	maxPasswordLen = 128
 	// DummyArgon2idHash is a valid precomputed Argon2id hash used for constant-time dummy verification
 	DummyArgon2idHash = "$argon2id$v=19$m=65536,t=1,p=4$dGVzdHNhbHRmb3JkdW1teTE$dGVzdGhhc2hmb3JkdW1teXRpbWluZ3Byb3RlY3Q"
@@ -46,13 +48,19 @@ func NewSecurityManager(jwtSecret string, accessDuration time.Duration) *Securit
 
 // GenerateAccessToken signs a short-lived HMAC-SHA256 JWT
 func (s *SecurityManager) GenerateAccessToken(userID uuid.UUID) (string, error) {
+	if userID == uuid.Nil {
+		return "", errors.New("cannot generate access token for nil user ID")
+	}
+	now := time.Now()
 	claims := TokenClaims{
 		UserID: userID,
 		RegisteredClaims: jwt.RegisteredClaims{
+			ID:        uuid.New().String(),
 			Issuer:    tokenIssuer,
 			Subject:   userID.String(),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(s.accessDuration)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			ExpiresAt: jwt.NewNumericDate(now.Add(s.accessDuration)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
 		},
 	}
 	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
@@ -77,8 +85,8 @@ func (s *SecurityManager) VerifyAccessToken(tokenString string) (*TokenClaims, e
 		return nil, ErrInvalidToken
 	}
 
-	// Verify expected token issuer
-	if claims.Issuer != tokenIssuer {
+	// Verify expected token issuer and non-nil user identity
+	if claims.Issuer != tokenIssuer || claims.UserID == uuid.Nil || claims.Subject == "" {
 		return nil, ErrInvalidToken
 	}
 
@@ -99,6 +107,9 @@ func (s *SecurityManager) GenerateRandomToken(bytesLen int) (string, error) {
 
 // HashPassword hashes credentials using Argon2id with strict length bounds
 func (s *SecurityManager) HashPassword(password string) (string, error) {
+	if len(password) < minPasswordLen {
+		return "", ErrPasswordTooShort
+	}
 	if len(password) > maxPasswordLen {
 		return "", ErrPasswordTooLong
 	}
@@ -117,6 +128,9 @@ func (s *SecurityManager) HashPassword(password string) (string, error) {
 
 // VerifyPassword validates raw password input against stored Argon2id string with constant-time comparison
 func (s *SecurityManager) VerifyPassword(password, encodedHash string) error {
+	if len(password) < minPasswordLen {
+		return ErrPasswordTooShort
+	}
 	if len(password) > maxPasswordLen {
 		return ErrPasswordTooLong
 	}
