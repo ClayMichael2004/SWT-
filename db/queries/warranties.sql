@@ -4,13 +4,18 @@ INSERT INTO warranties (
     item_name,
     brand,
     serial_number,
+    model,
+    price,
     purchase_date,
     expiry_date,
+    reminder_days_before,
+    reminder_time,
     receipt_url,
     support_contact,
+    support_url,
     notes
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
 )
 RETURNING *;
 
@@ -25,17 +30,29 @@ FROM warranties
 WHERE user_id = $1
 ORDER BY expiry_date ASC;
 
+-- name: ListWarrantiesByUserPaginated :many
+SELECT *
+FROM warranties
+WHERE user_id = $1
+ORDER BY expiry_date ASC
+LIMIT $2 OFFSET $3;
+
 -- name: UpdateWarranty :one
 UPDATE warranties
 SET 
     item_name = COALESCE(sqlc.narg('item_name'), item_name),
-    brand = COALESCE(sqlc.narg('brand'), brand),
-    serial_number = COALESCE(sqlc.narg('serial_number'), serial_number),
+    brand = CASE WHEN sqlc.arg('set_brand')::boolean THEN sqlc.narg('brand') ELSE brand END,
+    serial_number = CASE WHEN sqlc.arg('set_serial_number')::boolean THEN sqlc.narg('serial_number') ELSE serial_number END,
+    model = CASE WHEN sqlc.arg('set_model')::boolean THEN sqlc.narg('model') ELSE model END,
+    price = COALESCE(sqlc.narg('price'), price),
     purchase_date = COALESCE(sqlc.narg('purchase_date'), purchase_date),
     expiry_date = COALESCE(sqlc.narg('expiry_date'), expiry_date),
-    receipt_url = COALESCE(sqlc.narg('receipt_url'), receipt_url),
-    support_contact = COALESCE(sqlc.narg('support_contact'), support_contact),
-    notes = COALESCE(sqlc.narg('notes'), notes),
+    reminder_days_before = COALESCE(sqlc.narg('reminder_days_before'), reminder_days_before),
+    reminder_time = COALESCE(sqlc.narg('reminder_time'), reminder_time),
+    receipt_url = CASE WHEN sqlc.arg('set_receipt_url')::boolean THEN sqlc.narg('receipt_url') ELSE receipt_url END,
+    support_contact = CASE WHEN sqlc.arg('set_support_contact')::boolean THEN sqlc.narg('support_contact') ELSE support_contact END,
+    support_url = CASE WHEN sqlc.arg('set_support_url')::boolean THEN sqlc.narg('support_url') ELSE support_url END,
+    notes = CASE WHEN sqlc.arg('set_notes')::boolean THEN sqlc.narg('notes') ELSE notes END,
     updated_at = NOW()
 WHERE id = sqlc.arg('id') AND user_id = sqlc.arg('user_id')
 RETURNING *;
