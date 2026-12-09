@@ -33,5 +33,11 @@ services:
         value: "24"
       - key: WORKER_LOOKAHEAD_DAYS
         value: "30"
+      - key: BREVO_API_KEY
+        sync: false
+      - key: MAIL_FROM_EMAIL
+        sync: false
+      - key: MAIL_FROM_NAME
+        value: "SWT"
       - key: TRUSTED_PROXIES
         value: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,127.0.0.1/32"
