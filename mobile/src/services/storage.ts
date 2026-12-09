@@ -30,7 +30,7 @@ export const defaultSettings: AppSettings = {
   currency: 'USD',
   backendUrl: ENV_API_URL || (typeof __DEV__ !== 'undefined' && __DEV__ ? 'http://localhost:8080' : ''),
   biometricsEnabled: true,
-  autoLockMinutes: 10080, // 7 days default inactivity lock
+  autoLockMinutes: 15, // Always locks on cold reopen, plus 15m warm background window
   offlineMode: false,
   reminderTime: '09:00',
   remindersEnabled: true,
@@ -120,8 +120,11 @@ export const storage = {
       } else if (!ENV_API_URL && typeof __DEV__ !== 'undefined' && !__DEV__ && isLocalhostUrl) {
         merged.backendUrl = '';
       }
-      if (parsed?.autoLockMinutes === 5 && !parsed?.sessionLockConfigured) {
-        merged.autoLockMinutes = 10080;
+      if (
+        (parsed?.autoLockMinutes === 5 || parsed?.autoLockMinutes === 10080) &&
+        !parsed?.sessionLockConfigured
+      ) {
+        merged.autoLockMinutes = 15;
         merged.sessionLockConfigured = true;
         await AsyncStorage.setItem(STORAGE_KEYS.SETTINGS, JSON.stringify(merged));
       }
