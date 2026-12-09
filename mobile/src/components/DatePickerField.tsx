@@ -170,7 +170,7 @@ export const DatePickerField: React.FC<DatePickerFieldProps> = ({
         <Text style={[styles.helperText, { color: theme.text3 }]}>{helperText}</Text>
       ) : null}
 
-      <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
+      <Modal visible={open} transparent statusBarTranslucent animationType="fade" onRequestClose={() => setOpen(false)}>
         <View style={styles.modalOverlay}>
           <TouchableOpacity
             style={StyleSheet.absoluteFill}
@@ -360,9 +360,9 @@ const styles = StyleSheet.create({
   calendarCard: {
     width: '100%',
     maxWidth: 360,
-    borderRadius: 20,
+    borderRadius: 22,
     borderWidth: 1,
-    padding: 16,
+    padding: 18,
   },
   calendarHeader: {
     flexDirection: 'row',
