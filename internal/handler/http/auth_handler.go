@@ -46,6 +46,16 @@ type PushTokenRequest struct {
 	Platform      string `json:"platform" binding:"omitempty,max=16"`
 }
 
+type ForgotPasswordRequest struct {
+	Email string `json:"email" binding:"required,email,max=255"`
+}
+
+type ResetPasswordRequest struct {
+	Email       string `json:"email" binding:"required,email,max=255"`
+	OTP         string `json:"otp" binding:"required,len=6"`
+	NewPassword string `json:"new_password" binding:"required,min=8,max=128"`
+}
+
 func (h *AuthHandler) Register(c *gin.Context) {
 	var req RegisterRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -217,4 +227,62 @@ func (h *AuthHandler) UnregisterPushToken(c *gin.Context) {
 	}
 
 	response.JSON(c, http.StatusOK, gin.H{"unregistered": true})
+}
+
+func (h *AuthHandler) ForgotPassword(c *gin.Context) {
+	var req ForgotPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	err := h.authService.RequestPasswordReset(c.Request.Context(), req.Email)
+	if err != nil {
+		if errors.Is(err, service.ErrEmailServiceUnavailable) {
+			response.ErrorJSON(c, http.StatusServiceUnavailable, "EMAIL_NOT_CONFIGURED", "Email verification is not configured on the server yet.")
+			return
+		}
+		if errors.Is(err, service.ErrOTPResendCooldown) {
+			response.ErrorJSON(c, http.StatusTooManyRequests, "OTP_COOLDOWN", err.Error())
+			return
+		}
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{
+		"sent":    true,
+		"message": "If an account exists for that email, we sent a 6-digit code.",
+	})
+}
+
+func (h *AuthHandler) ResetPassword(c *gin.Context) {
+	var req ResetPasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	tokens, user, err := h.authService.ResetPasswordWithOTP(c.Request.Context(), req.Email, req.OTP, req.NewPassword)
+	if err != nil {
+		if errors.Is(err, service.ErrOTPTooManyAttempts) {
+			response.ErrorJSON(c, http.StatusTooManyRequests, "OTP_TOO_MANY_ATTEMPTS", err.Error())
+			return
+		}
+		if errors.Is(err, service.ErrInvalidOrExpiredOTP) {
+			response.ErrorJSON(c, http.StatusBadRequest, "INVALID_OTP", err.Error())
+			return
+		}
+		if errors.Is(err, security.ErrPasswordTooShort) || errors.Is(err, security.ErrPasswordTooLong) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, gin.H{
+		"user":   user,
+		"tokens": tokens,
+	})
 }
