@@ -15,10 +15,12 @@ type mockQuerierForHandler struct {
 	createUser                      func(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error)
 	createWarranty                  func(ctx context.Context, arg postgres.CreateWarrantyParams) (postgres.Warranty, error)
 	deleteSubscription              func(ctx context.Context, arg postgres.DeleteSubscriptionParams) (int64, error)
-	deleteUserPushToken             func(ctx context.Context, arg postgres.DeleteUserPushTokenParams) error
-	deleteWarranty                  func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error)
-	getRefreshTokenByHash           func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
-	getSubscriptionByID             func(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error)
+	deleteUserPushToken              func(ctx context.Context, arg postgres.DeleteUserPushTokenParams) error
+	deleteWarranty                   func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error)
+	deleteWarrantyReturning          func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error)
+	getRefreshTokenByHash            func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	getSubscriptionByID              func(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error)
+	getSubscriptionSummaryByUser     func(ctx context.Context, userID pgtype.UUID) ([]postgres.GetSubscriptionSummaryByUserRow, error)
 	getUserAuthByID                 func(ctx context.Context, id pgtype.UUID) (postgres.User, error)
 	getUserByEmail                  func(ctx context.Context, email string) (postgres.User, error)
 	getUserByID                     func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error)
@@ -87,6 +89,13 @@ func (m *mockQuerierForHandler) DeleteWarranty(ctx context.Context, arg postgres
 	return 1, nil
 }
 
+func (m *mockQuerierForHandler) DeleteWarrantyReturning(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error) {
+	if m.deleteWarrantyReturning != nil {
+		return m.deleteWarrantyReturning(ctx, arg)
+	}
+	return pgtype.Text{}, nil
+}
+
 func (m *mockQuerierForHandler) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
 	if m.getRefreshTokenByHash != nil {
 		return m.getRefreshTokenByHash(ctx, tokenHash)
@@ -99,6 +108,13 @@ func (m *mockQuerierForHandler) GetSubscriptionByID(ctx context.Context, arg pos
 		return m.getSubscriptionByID(ctx, arg)
 	}
 	return postgres.Subscription{}, nil
+}
+
+func (m *mockQuerierForHandler) GetSubscriptionSummaryByUser(ctx context.Context, userID pgtype.UUID) ([]postgres.GetSubscriptionSummaryByUserRow, error) {
+	if m.getSubscriptionSummaryByUser != nil {
+		return m.getSubscriptionSummaryByUser(ctx, userID)
+	}
+	return nil, nil
 }
 
 func (m *mockQuerierForHandler) GetUserAuthByID(ctx context.Context, id pgtype.UUID) (postgres.User, error) {

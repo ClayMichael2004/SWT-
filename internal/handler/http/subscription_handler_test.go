@@ -78,6 +78,16 @@ func TestSubscriptionHandler(t *testing.T) {
 				},
 			}, nil
 		},
+		getSubscriptionSummaryByUser: func(ctx context.Context, userID pgtype.UUID) ([]postgres.GetSubscriptionSummaryByUserRow, error) {
+			return []postgres.GetSubscriptionSummaryByUserRow{
+				{
+					Currency:    "USD",
+					TotalCount:  1,
+					ActiveCount: 1,
+					MonthlyBurn: 15.99,
+				},
+			}, nil
+		},
 		updateSubscription: func(ctx context.Context, arg postgres.UpdateSubscriptionParams) (postgres.Subscription, error) {
 			if arg.ID.Bytes == subID {
 				return postgres.Subscription{

@@ -83,11 +83,11 @@ func TestWarrantyHandler(t *testing.T) {
 			}
 			return postgres.Warranty{}, pgx.ErrNoRows
 		},
-		deleteWarranty: func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error) {
+		deleteWarrantyReturning: func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error) {
 			if arg.ID.Bytes == wID {
-				return 1, nil
+				return pgtype.Text{}, nil
 			}
-			return 0, nil
+			return pgtype.Text{}, pgx.ErrNoRows
 		},
 	}
 
