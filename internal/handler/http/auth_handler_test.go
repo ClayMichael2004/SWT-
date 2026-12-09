@@ -13,6 +13,7 @@ import (
 	"swt-backend/internal/domain"
 	httpHandler "swt-backend/internal/handler/http"
 	"swt-backend/internal/handler/http/middleware"
+	"swt-backend/internal/platform/mailer"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/repository/postgres"
 	"swt-backend/internal/service"
@@ -27,8 +28,8 @@ func init() {
 	gin.SetMode(gin.TestMode)
 }
 
-func setupAuthTestRouter(mockRepo postgres.Querier, sec *security.SecurityManager) *gin.Engine {
-	authService := service.NewAuthService(mockRepo, sec)
+func setupAuthTestRouterWithMailer(mockRepo postgres.Querier, sec *security.SecurityManager, m mailer.Mailer) *gin.Engine {
+	authService := service.NewAuthService(mockRepo, sec).WithMailer(m)
 	handler := httpHandler.NewAuthHandler(authService)
 
 	router := gin.New()
@@ -38,6 +39,8 @@ func setupAuthTestRouter(mockRepo postgres.Querier, sec *security.SecurityManage
 		v1.POST("/login", handler.Login)
 		v1.POST("/refresh", handler.Refresh)
 		v1.POST("/logout", handler.Logout)
+		v1.POST("/forgot-password", handler.ForgotPassword)
+		v1.POST("/reset-password", handler.ResetPassword)
 	}
 	protected := router.Group("/api/v1/protected")
 	protected.Use(middleware.AuthMiddleware(sec))
@@ -48,6 +51,10 @@ func setupAuthTestRouter(mockRepo postgres.Querier, sec *security.SecurityManage
 		protected.DELETE("/devices/push-token", handler.UnregisterPushToken)
 	}
 	return router
+}
+
+func setupAuthTestRouter(mockRepo postgres.Querier, sec *security.SecurityManager) *gin.Engine {
+	return setupAuthTestRouterWithMailer(mockRepo, sec, nil)
 }
 
 func TestAuthHandler_Register(t *testing.T) {
@@ -366,6 +373,92 @@ func TestAuthHandler_PushTokensAndChangePassword(t *testing.T) {
 		router.ServeHTTP(wGood, reqGood)
 		if wGood.Code != http.StatusOK {
 			t.Errorf("expected 200 for valid push token, got %d. Body: %s", wGood.Code, wGood.Body.String())
+		}
+	})
+}
+
+type handlerTestMailer struct {
+	otp string
+}
+
+func (m *handlerTestMailer) IsConfigured() bool { return true }
+func (m *handlerTestMailer) SendPasswordResetOTP(ctx context.Context, toEmail, otp string, expiresInMinutes int) error {
+	m.otp = otp
+	return nil
+}
+
+func TestAuthHandler_ForgotAndResetPasswordOTP(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+	otpID := uuid.New()
+
+	t.Run("forgot-password returns 503 when email service is unconfigured", func(t *testing.T) {
+		router := setupAuthTestRouter(&mockQuerierForHandler{}, sec)
+		body, _ := json.Marshal(map[string]string{"email": "user@example.com"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusServiceUnavailable {
+			t.Errorf("expected 503 Service Unavailable, got %d. Body: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("forgot-password and reset-password succeed end to end", func(t *testing.T) {
+		tm := &handlerTestMailer{}
+		var savedHash string
+		mockRepo := &mockQuerierForHandler{
+			getUserByEmail: func(ctx context.Context, email string) (postgres.User, error) {
+				return postgres.User{ID: domain.UUIDToPgtype(testUID), Email: email, Currency: "USD"}, nil
+			},
+			getLatestActivePasswordResetOTPByEmail: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				if savedHash == "" {
+					return postgres.PasswordResetOtp{}, pgx.ErrNoRows
+				}
+				return postgres.PasswordResetOtp{
+					ID:        domain.UUIDToPgtype(otpID),
+					UserID:    domain.UUIDToPgtype(testUID),
+					Email:     email,
+					OtpHash:   savedHash,
+					ExpiresAt: domain.TimestamptzToPgtype(time.Now().Add(10 * time.Minute)),
+				}, nil
+			},
+			createPasswordResetOTP: func(ctx context.Context, arg postgres.CreatePasswordResetOTPParams) (postgres.PasswordResetOtp, error) {
+				savedHash = arg.OtpHash
+				return postgres.PasswordResetOtp{ID: domain.UUIDToPgtype(otpID)}, nil
+			},
+			getUserByID: func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error) {
+				return postgres.GetUserByIDRow{
+					ID:        id,
+					Email:     "user@example.com",
+					Currency:  "USD",
+					CreatedAt: domain.TimestamptzToPgtype(time.Now()),
+				}, nil
+			},
+		}
+
+		router := setupAuthTestRouterWithMailer(mockRepo, sec, tm)
+
+		forgotBody, _ := json.Marshal(map[string]string{"email": "user@example.com"})
+		w1 := httptest.NewRecorder()
+		req1, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewBuffer(forgotBody))
+		req1.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w1, req1)
+		if w1.Code != http.StatusOK {
+			t.Fatalf("expected 200 on forgot-password, got %d. Body: %s", w1.Code, w1.Body.String())
+		}
+
+		resetBody, _ := json.Marshal(map[string]string{
+			"email":        "user@example.com",
+			"otp":          tm.otp,
+			"new_password": "RecoveredSyncPassword123!",
+		})
+		w2 := httptest.NewRecorder()
+		req2, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/reset-password", bytes.NewBuffer(resetBody))
+		req2.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w2, req2)
+		if w2.Code != http.StatusOK {
+			t.Fatalf("expected 200 on reset-password, got %d. Body: %s", w2.Code, w2.Body.String())
 		}
 	})
 }
