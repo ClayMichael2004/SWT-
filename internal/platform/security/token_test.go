@@ -147,3 +147,35 @@ func TestRandomTokenGeneration(t *testing.T) {
 		t.Errorf("expected base64 token length >= 32, got %d", len(token1))
 	}
 }
+
+func TestOTPGenerationAndVerification(t *testing.T) {
+	sm := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+
+	otp, err := security.GenerateNumericOTP(6)
+	if err != nil {
+		t.Fatalf("GenerateNumericOTP failed: %v", err)
+	}
+	if len(otp) != 6 {
+		t.Fatalf("expected 6-digit OTP, got %q", otp)
+	}
+	for _, r := range otp {
+		if r < '0' || r > '9' {
+			t.Fatalf("expected digits only in OTP, got %q", otp)
+		}
+	}
+
+	hash := sm.HashOTP("User@Example.com", otp)
+	if len(hash) != 64 {
+		t.Fatalf("expected 64-char hex HMAC hash, got len=%d", len(hash))
+	}
+	if !sm.VerifyOTPHash("  user@example.com ", otp, hash) {
+		t.Errorf("expected VerifyOTPHash to match normalized email and valid OTP")
+	}
+	if sm.VerifyOTPHash("other@example.com", otp, hash) {
+		t.Errorf("expected VerifyOTPHash to reject different email")
+	}
+	if sm.VerifyOTPHash("user@example.com", "000000", hash) && otp != "000000" {
+		t.Errorf("expected VerifyOTPHash to reject wrong OTP")
+	}
+}
+
