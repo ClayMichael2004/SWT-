@@ -11,7 +11,6 @@ import {
   useWindowDimensions,
   KeyboardAvoidingView,
   Image,
-  Alert,
   ActivityIndicator,
   RefreshControl,
   AppState,
@@ -28,6 +27,8 @@ import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 
 import { Icon } from './src/icons/Icon';
+import { AppDialogConfig, AppDialogModal } from './src/components/AppDialog';
+import { AppSheet } from './src/components/AppSheet';
 import { DatePickerField } from './src/components/DatePickerField';
 import { LandingScreen } from './src/components/LandingScreen';
 import { darkTheme, lightTheme, Theme } from './src/theme/theme';
@@ -39,7 +40,7 @@ import {
   AuthUser,
   AppNotification,
 } from './src/types';
-import { api, setApiBaseUrl } from './src/services/api';
+import { api, ApiError, setApiBaseUrl } from './src/services/api';
 import { storage, defaultSettings } from './src/services/storage';
 import { scannerService, SmartReceiptAnalysis, ScanProgressCallback } from './src/services/scanner';
 import {
@@ -72,6 +73,7 @@ import {
   shouldLockForInactivity,
 } from './src/services/sessionLock';
 import { injectGlobalScrollbarHiding, noScrollbarProps } from './src/utils/scrollStyles';
+import { generateSecureSyncSecret } from './src/utils/crypto';
 
 // Single source of truth for zero-scrollbar configuration
 const noScrollProps = noScrollbarProps;
@@ -227,6 +229,9 @@ function MainApp() {
   const [selectedWarranty, setSelectedWarranty] = useState<Warranty | null>(null);
   const [copiedSerial, setCopiedSerial] = useState('');
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<AppDialogConfig | null>(null);
+  const showDialog = useCallback((cfg: AppDialogConfig) => setDialog(cfg), []);
+  const closeDialog = useCallback(() => setDialog(null), []);
 
   // Plus (+) Button Add Flow State
   // Step 1: 'category' (Subscription vs Warranty)
@@ -239,12 +244,17 @@ function MainApp() {
   const [isScanning, setIsScanning] = useState(false);
   const [scannedData, setScannedData] = useState<SmartReceiptAnalysis | null>(null);
 
-  // Local Fingerprint PIN Reset Modal State (from Login screen)
+  // PIN Reset Modal State (Email OTP + local Fingerprint fallback)
   const [resetPinModalVisible, setResetPinModalVisible] = useState(false);
+  const [resetStep, setResetStep] = useState<'email' | 'verify' | 'fingerprint'>('email');
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetOtp, setResetOtp] = useState('');
   const [resetPinUser, setResetPinUser] = useState<AuthUser | null>(null);
   const [resetNewPin, setResetNewPin] = useState('');
   const [resetConfirmPin, setResetConfirmPin] = useState('');
   const [resetPinError, setResetPinError] = useState('');
+  const [isSendingOtp, setIsSendingOtp] = useState(false);
+  const [otpResendSeconds, setOtpResendSeconds] = useState(0);
   const [isResettingPin, setIsResettingPin] = useState(false);
 
   // Background Tasks & Loading States for UI/UX Feedback
@@ -254,6 +264,7 @@ function MainApp() {
   const [isSavingRecord, setIsSavingRecord] = useState(false);
   const [isDeletingRecord, setIsDeletingRecord] = useState(false);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'device'>('idle');
+  const [cloudSyncNote, setCloudSyncNote] = useState('');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [scanStatus, setScanStatus] = useState('Analyzing document and extracting details...');
   const [scanStageIndex, setScanStageIndex] = useState(1);
@@ -304,14 +315,22 @@ function MainApp() {
     setNotifPermission(perm);
     if (!perm.granted) {
       if (!perm.canAskAgain && Platform.OS !== 'web') {
-        Alert.alert(
-          'Enable Notifications',
-          'Notifications are blocked in Android/iOS Settings. Open app settings to allow reminder banners and alarm sounds.',
-          [
-            { text: 'Not Now', style: 'cancel' },
-            { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) },
-          ]
-        );
+        showDialog({
+          title: 'Enable Notifications',
+          message: 'Notifications are turned off in phone settings. Allow them to receive renewal banners and reminder chimes.',
+          tone: 'warning',
+          icon: 'bell',
+          actions: [
+            { label: 'Not now', variant: 'secondary' },
+            {
+              label: 'Open Settings',
+              variant: 'primary',
+              onPress: () => {
+                Linking.openSettings().catch(() => {});
+              },
+            },
+          ],
+        });
       } else {
         showToast('Notification permission is needed to alert you.');
       }
@@ -459,6 +478,15 @@ function MainApp() {
     return () => clearInterval(timer);
   }, [lockoutUntil]);
 
+  // 60s countdown for Email OTP resend cooldown
+  useEffect(() => {
+    if (otpResendSeconds <= 0) return;
+    const timer = setTimeout(() => {
+      setOtpResendSeconds((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearTimeout(timer);
+  }, [otpResendSeconds]);
+
   // Initialize App
   const initializeApp = useCallback(async () => {
     try {
@@ -535,6 +563,8 @@ function MainApp() {
             setSubscriptions(res.subscriptions);
             setWarranties(res.warranties);
             setHasPendingSync(await syncService.hasPendingTasks(auth.user!.id));
+            setCloudSyncStatus('synced');
+            setCloudSyncNote('');
             const syncedCount = await notificationService.syncAllScheduledReminders(
               res.subscriptions,
               res.warranties,
@@ -542,6 +572,9 @@ function MainApp() {
               auth.user?.id
             );
             setScheduledAlarmsCount(syncedCount);
+          } else if (res.errorReason) {
+            setCloudSyncStatus('device');
+            setCloudSyncNote(res.errorReason);
           }
         }).catch(() => {});
       } else {
@@ -578,6 +611,8 @@ function MainApp() {
         if (res.isOnline && res.didSync) {
           setSubscriptions(res.subscriptions);
           setWarranties(res.warranties);
+          setCloudSyncStatus('synced');
+          setCloudSyncNote('');
           const syncedCount = await notificationService.syncAllScheduledReminders(
             res.subscriptions,
             res.warranties,
@@ -588,6 +623,9 @@ function MainApp() {
           if (opts?.showSyncedToast && res.flushedCount > 0) {
             showToast('Synced to cloud');
           }
+        } else if (!res.isOnline && res.errorReason) {
+          setCloudSyncStatus('device');
+          setCloudSyncNote(res.errorReason);
         }
       } catch {
         // Silent in background
@@ -740,10 +778,19 @@ function MainApp() {
 
     let cancelled = false;
     let delayMs = 15_000;
+    let retries = 0;
+    const MAX_BACKOFF_RETRIES = 4;
+    const NON_TRANSIENT_ERRORS = new Set([
+      'ACCOUNT_EXISTS_RESET_NEEDED',
+      'CLOUD_NOT_CONFIGURED',
+      'VALIDATION_ERROR',
+      'UNAUTHORIZED',
+    ]);
     let timer: ReturnType<typeof setTimeout>;
 
     const attemptFlush = async () => {
       if (cancelled) return;
+      retries++;
       try {
         const res = await syncService.flushAndGetLatest(authUser);
         if (cancelled) return;
@@ -751,15 +798,26 @@ function MainApp() {
           setSubscriptions(res.subscriptions);
           setWarranties(res.warranties);
           setHasPendingSync(res.remainingCount > 0);
+          setCloudSyncStatus(res.remainingCount === 0 ? 'synced' : 'device');
+          setCloudSyncNote('');
           if (res.processedCount > 0 && res.remainingCount === 0) {
             showToast('Synced to cloud');
           }
+          if (res.remainingCount === 0) return;
+        } else {
+          if (res.errorReason) {
+            setCloudSyncStatus('device');
+            setCloudSyncNote(res.errorReason);
+          }
+          if (res.errorCode && NON_TRANSIENT_ERRORS.has(res.errorCode)) {
+            return;
+          }
         }
       } catch {
-        // retry on backoff
+        // retry on transient failure within retry budget
       }
-      if (!cancelled) {
-        delayMs = Math.min(60_000, delayMs * 2);
+      if (!cancelled && retries < MAX_BACKOFF_RETRIES) {
+        delayMs = Math.min(120_000, delayMs * 2);
         timer = setTimeout(attemptFlush, delayMs);
       }
     };
@@ -971,6 +1029,10 @@ function MainApp() {
       }
 
       if (matchedUser) {
+        api.setAuthToken(null);
+        api.setRefreshToken(null);
+        setCloudSyncStatus('syncing');
+        setCloudSyncNote('');
         setAuthUser(matchedUser);
         setIsAuthenticated(true);
         setIsAppLocked(false);
@@ -1005,6 +1067,8 @@ function MainApp() {
           if (res.isOnline) {
             setSubscriptions(res.subscriptions);
             setWarranties(res.warranties);
+            setCloudSyncStatus('synced');
+            setCloudSyncNote('');
             const syncedCount = await notificationService.syncAllScheduledReminders(
               res.subscriptions,
               res.warranties,
@@ -1012,6 +1076,9 @@ function MainApp() {
               matchedUser.id
             );
             setScheduledAlarmsCount(syncedCount);
+          } else if (res.errorReason) {
+            setCloudSyncStatus('device');
+            setCloudSyncNote(res.errorReason);
           }
         }).catch(() => {});
       } else {
@@ -1049,6 +1116,10 @@ function MainApp() {
             const lastUserId = await storage.loadLastSignedInUserId();
             user = (lastUserId ? users.find((u) => u.id === lastUserId) : undefined) || users[0];
           }
+          api.setAuthToken(null);
+          api.setRefreshToken(null);
+          setCloudSyncStatus('syncing');
+          setCloudSyncNote('');
           setAuthUser(user);
           setIsAuthenticated(true);
           setIsAppLocked(false);
@@ -1081,6 +1152,8 @@ function MainApp() {
             if (res.isOnline) {
               setSubscriptions(res.subscriptions);
               setWarranties(res.warranties);
+              setCloudSyncStatus('synced');
+              setCloudSyncNote('');
               const syncedCount = await notificationService.syncAllScheduledReminders(
                 res.subscriptions,
                 res.warranties,
@@ -1088,6 +1161,9 @@ function MainApp() {
                 user.id
               );
               setScheduledAlarmsCount(syncedCount);
+            } else if (res.errorReason) {
+              setCloudSyncStatus('device');
+              setCloudSyncNote(res.errorReason);
             }
           }).catch(() => {});
         } else {
@@ -1095,7 +1171,13 @@ function MainApp() {
         }
       }
     } catch (err: any) {
-      Alert.alert('Notice', 'Biometric authentication was not completed.');
+      showDialog({
+        title: 'Verification Notice',
+        message: 'Fingerprint verification was not completed.',
+        tone: 'info',
+        icon: 'lock',
+        actions: [{ label: 'OK', variant: 'primary' }],
+      });
     } finally {
       setIsBiometricLoading(false);
     }
@@ -1104,8 +1186,9 @@ function MainApp() {
   // Registration
   const handleRegister = async () => {
     setRegError('');
-    if (!regEmail.trim() || !regEmail.includes('@')) {
-      setRegError('Please provide a valid email address.');
+    const trimmedEmail = regEmail.trim().toLowerCase();
+    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedEmail)) {
+      setRegError('Please enter a valid email address.');
       return;
     }
     if (!regFullName.trim()) {
@@ -1131,13 +1214,17 @@ function MainApp() {
       const firstName = nameParts[0] || 'User';
       const lastName = nameParts.slice(1).join(' ') || '';
 
-      // Reset in-memory collections before switching user context
+      // Clear prior account in-memory state and tokens before switching user context
+      api.setAuthToken(null);
+      api.setRefreshToken(null);
       setSubscriptions([]);
       setWarranties([]);
       setNotifications([]);
+      setCloudSyncStatus('syncing');
+      setCloudSyncNote('');
 
       const created = await storage.registerUser({
-        email: regEmail.trim(),
+        email: trimmedEmail,
         firstName,
         lastName,
         username: regUsername.trim().toLowerCase(),
@@ -1170,8 +1257,49 @@ function MainApp() {
       setNotifPermission(perm);
       setScheduledAlarmsCount(0);
 
-      // Seamless background sync & account setup with Go backend
-      syncService.syncAll(created, regPin).catch(() => {});
+      // Register & sync directly with Go backend (passes isNewUser so it registers cleanly first)
+      syncService
+        .syncAll(created, regPin, { isNewUser: true })
+        .then(async (res) => {
+          setHasPendingSync(await syncService.hasPendingTasks(created.id));
+          if (res.isOnline) {
+            setSubscriptions(res.subscriptions);
+            setWarranties(res.warranties);
+            setCloudSyncStatus('synced');
+            setCloudSyncNote('');
+          } else {
+            setCloudSyncStatus('device');
+            setCloudSyncNote(res.errorReason || 'Saved on phone — will sync automatically.');
+            if (res.errorCode === 'ACCOUNT_EXISTS_RESET_NEEDED') {
+              showDialog({
+                title: 'Email Already Registered',
+                message: 'This email is already saved in the cloud from an earlier install. Reset via email code to reconnect your items.',
+                tone: 'warning',
+                icon: 'lock',
+                actions: [
+                  { label: 'Later', variant: 'secondary' },
+                  {
+                    label: 'Reset via Email',
+                    variant: 'primary',
+                    onPress: async () => {
+                      const recoveryEmail = created.email;
+                      await handleSignOut();
+                      setAuthScreen('login');
+                      setLoginIdentifier(recoveryEmail);
+                      setResetEmail(recoveryEmail);
+                      setResetStep('email');
+                      setResetPinError('');
+                      setResetPinModalVisible(true);
+                    },
+                  },
+                ],
+              });
+            }
+          }
+        })
+        .catch(() => {
+          setCloudSyncStatus('device');
+        });
     } catch (e: any) {
       setRegError(e.message || 'Registration could not be completed.');
     } finally {
@@ -1181,15 +1309,21 @@ function MainApp() {
 
   const triggerSyncFlush = useCallback(async (user: AuthUser) => {
     setHasPendingSync(true);
+    setCloudSyncStatus('syncing');
     try {
       const res = await syncService.flushAndGetLatest(user);
       setHasPendingSync(res.remainingCount > 0);
       if (res.isOnline) {
         setSubscriptions(res.subscriptions);
         setWarranties(res.warranties);
+        setCloudSyncStatus(res.remainingCount === 0 ? 'synced' : 'device');
+        setCloudSyncNote('');
+      } else if (res.errorReason) {
+        setCloudSyncStatus('device');
+        setCloudSyncNote(res.errorReason);
       }
     } catch {
-      // Queue remains persisted for automatic retry on reconnect
+      setCloudSyncStatus('device');
     }
   }, []);
 
@@ -1202,6 +1336,8 @@ function MainApp() {
     await storage.signOut();
     api.setAuthToken(null);
     api.setRefreshToken(null);
+    setCloudSyncStatus('idle');
+    setCloudSyncNote('');
     setIsAuthenticated(false);
     setIsAppLocked(false);
     setShowLockPinInput(false);
@@ -1428,17 +1564,15 @@ function MainApp() {
 
   const handleStartPinReset = async () => {
     setResetPinError('');
+    setResetOtp('');
     setResetNewPin('');
     setResetConfirmPin('');
+    setResetStep('email');
 
     const users = await storage.loadRegisteredUsers();
-    if (users.length === 0) {
-      Alert.alert('No Account Found', 'Sign up on this device to create a 6-digit PIN.');
-      return;
-    }
-
-    const idLower = loginIdentifier.trim().toLowerCase();
-    const targetUser =
+    const idTrim = loginIdentifier.trim();
+    const idLower = idTrim.toLowerCase();
+    const localMatch =
       (idLower
         ? users.find(
             (u) =>
@@ -1447,20 +1581,156 @@ function MainApp() {
           )
         : undefined) || users[0];
 
-    if (!biometricAvailable) {
-      Alert.alert(
-        'Fingerprint Required',
-        "For your security, your PIN cannot be recovered. Enroll a fingerprint in your phone's Security Settings to reset your PIN on this device."
-      );
+    setResetPinUser(localMatch || null);
+    setResetEmail(idTrim.includes('@') ? idLower : localMatch?.email || '');
+    setResetPinModalVisible(true);
+  };
+
+  const handleSendResetOtp = async () => {
+    setResetPinError('');
+    const cleanEmail = resetEmail.trim().toLowerCase();
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(cleanEmail)) {
+      setResetPinError('Enter the email address for your account.');
       return;
     }
+
+    setIsSendingOtp(true);
+    try {
+      await api.forgotPassword(cleanEmail);
+      setOtpResendSeconds(60);
+      setResetStep('verify');
+      showToast('Check your email for a 6-digit code');
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        if (err.code === 'CLOUD_NOT_CONFIGURED' || err.code === 'EMAIL_NOT_CONFIGURED') {
+          setResetPinError(
+            'Email reset is not active on the server yet. Add BREVO_API_KEY and MAIL_FROM_EMAIL on Render.'
+          );
+        } else {
+          setResetPinError(err.message);
+        }
+      } else {
+        setResetPinError('Could not reach the server. Check your internet connection.');
+      }
+    } finally {
+      setIsSendingOtp(false);
+    }
+  };
+
+  const handleSwitchToFingerprintReset = async () => {
+    setResetPinError('');
+    if (!biometricAvailable) {
+      setResetPinError('No fingerprint is enrolled on this phone.');
+      return;
+    }
+    const users = await storage.loadRegisteredUsers();
+    if (users.length === 0) {
+      setResetPinError('No local account found on this phone. Use Email code instead.');
+      return;
+    }
+    const cleanEmail = resetEmail.trim().toLowerCase();
+    const targetUser =
+      (cleanEmail ? users.find((u) => u.email.toLowerCase() === cleanEmail) : undefined) ||
+      resetPinUser ||
+      users[0];
 
     const authRes = await authenticateWithFingerprint('Verify fingerprint to reset your SWT PIN');
     if (authRes.success) {
       setResetPinUser(targetUser);
-      setResetPinModalVisible(true);
+      setResetNewPin('');
+      setResetConfirmPin('');
+      setResetStep('fingerprint');
     } else if (authRes.error !== 'user_cancel' && authRes.error !== 'app_cancel') {
-      Alert.alert('Verification Failed', 'Fingerprint verification was not completed.');
+      setResetPinError('Fingerprint verification was not completed.');
+    }
+  };
+
+  const handleConfirmOtpPinReset = async () => {
+    setResetPinError('');
+    const cleanEmail = resetEmail.trim().toLowerCase();
+    const cleanOtp = resetOtp.trim();
+    if (!/^\d{6}$/.test(cleanOtp)) {
+      setResetPinError('Enter the 6-digit code from your email.');
+      return;
+    }
+    if (!resetNewPin || resetNewPin.length !== 6 || !/^\d{6}$/.test(resetNewPin)) {
+      setResetPinError('New PIN must be exactly 6 digits.');
+      return;
+    }
+    if (resetNewPin !== resetConfirmPin) {
+      setResetPinError('PIN confirmation does not match.');
+      return;
+    }
+
+    setIsResettingPin(true);
+    try {
+      const newSyncSecret = generateSecureSyncSecret();
+      const res = await api.resetPasswordWithOtp(cleanEmail, cleanOtp, newSyncSecret);
+
+      const recoveredUser = await storage.upsertRecoveredUser({
+        email: cleanEmail,
+        pin: resetNewPin,
+        currency: res.user?.currency || 'USD',
+        syncSecret: newSyncSecret,
+      });
+      await storage.saveAuth(recoveredUser, res.tokens);
+
+      setAuthUser(recoveredUser);
+      setIsAuthenticated(true);
+      setIsAppLocked(false);
+      await storage.saveLastActiveAt(Date.now());
+
+      const [localSubs, localWars, localNotifs] = await Promise.all([
+        storage.loadSubscriptions(recoveredUser.id),
+        storage.loadWarranties(recoveredUser.id),
+        notificationService.loadNotifications(recoveredUser.id),
+      ]);
+      setSubscriptions(localSubs);
+      setWarranties(localWars);
+      setNotifications(localNotifs);
+
+      setResetPinModalVisible(false);
+      setResetOtp('');
+      setResetNewPin('');
+      setResetConfirmPin('');
+      setLoginPin('');
+      setCloudSyncStatus('syncing');
+      setCloudSyncNote('');
+
+      showToast('PIN reset! Restoring your items...');
+
+      const perm = await notificationService.initializeNotifications();
+      setNotifPermission(perm);
+
+      syncService
+        .syncAll(recoveredUser)
+        .then(async (syncRes) => {
+          if (syncRes.isOnline) {
+            setSubscriptions(syncRes.subscriptions);
+            setWarranties(syncRes.warranties);
+            setCloudSyncStatus('synced');
+            setCloudSyncNote('');
+            const armed = await notificationService.syncAllScheduledReminders(
+              syncRes.subscriptions,
+              syncRes.warranties,
+              settings,
+              recoveredUser.id
+            );
+            setScheduledAlarmsCount(armed);
+          } else if (syncRes.errorReason) {
+            setCloudSyncStatus('device');
+            setCloudSyncNote(syncRes.errorReason);
+          }
+        })
+        .catch(() => {});
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        setResetPinError(err.message);
+      } else {
+        setResetPinError('Could not complete reset. Check your internet and try again.');
+      }
+    } finally {
+      setIsResettingPin(false);
     }
   };
 
@@ -1568,7 +1838,13 @@ function MainApp() {
         showToast('Scan cancelled');
       }
     } catch (e: any) {
-      Alert.alert('Scanner', e?.message || 'Could not scan document. You can enter details manually.');
+      showDialog({
+        title: 'Scanner Notice',
+        message: e?.message || 'Could not scan that file. You can enter the details below.',
+        tone: 'warning',
+        icon: 'file',
+        actions: [{ label: 'Enter manually', variant: 'primary' }],
+      });
       setAddFlowStep('review');
     } finally {
       setIsScanning(false);
@@ -1581,16 +1857,25 @@ function MainApp() {
   // Save Item (From Scan, Manual Input, or Edit)
   const handleConfirmAndSaveItem = async () => {
     if (!formName.trim()) {
-      Alert.alert('Name Required', 'Please enter a name for this record.');
+      showDialog({
+        title: 'Name Required',
+        message: 'Enter a name for this record before saving.',
+        tone: 'warning',
+        icon: 'file',
+        actions: [{ label: 'OK', variant: 'primary' }],
+      });
       return;
     }
 
     const normalizedPrimaryDate = normalizeFlexibleDate(formDate);
     if (!normalizedPrimaryDate) {
-      Alert.alert(
-        'Invalid Date',
-        `Please pick or enter a valid ${addType === 'subscription' ? 'next billing date' : 'purchase date'} (YYYY-MM-DD).`
-      );
+      showDialog({
+        title: 'Invalid Date',
+        message: `Pick or enter a valid ${addType === 'subscription' ? 'next billing date' : 'purchase date'}.`,
+        tone: 'warning',
+        icon: 'clock',
+        actions: [{ label: 'OK', variant: 'primary' }],
+      });
       return;
     }
 
@@ -1599,7 +1884,13 @@ function MainApp() {
       if (addType === 'subscription') {
         const amt = parseFloat(formAmount);
         if (isNaN(amt) || amt <= 0) {
-          Alert.alert('Amount Required', 'Please enter a valid subscription price.');
+          showDialog({
+            title: 'Amount Required',
+            message: 'Enter a valid subscription price greater than zero.',
+            tone: 'warning',
+            icon: 'card',
+            actions: [{ label: 'OK', variant: 'primary' }],
+          });
           setIsSavingRecord(false);
           return;
         }
@@ -1682,7 +1973,13 @@ function MainApp() {
         // Warranty
         const normalizedExpiry = normalizeFlexibleDate(formExpiryDate);
         if (!normalizedExpiry) {
-          Alert.alert('Invalid Expiry Date', 'Please pick or enter a valid warranty expiry date (YYYY-MM-DD).');
+          showDialog({
+            title: 'Invalid Expiry Date',
+            message: 'Pick or enter a valid warranty expiry date.',
+            tone: 'warning',
+            icon: 'clock',
+            actions: [{ label: 'OK', variant: 'primary' }],
+          });
           setIsSavingRecord(false);
           return;
         }
@@ -2057,7 +2354,7 @@ function MainApp() {
             onPress={handleStartPinReset}
           >
             <Text style={styles.neumorphicForgotText}>
-              Forgotten your PIN? <Text style={{ fontWeight: '700' }}>Reset via {biometricLabel}</Text>
+              Forgotten your PIN? <Text style={{ fontWeight: '700' }}>Reset via Email</Text>
             </Text>
           </TouchableOpacity>
 
@@ -2099,76 +2396,238 @@ function MainApp() {
           </View>
         </ScrollView>
 
-        {/* PIN Reset Modal after Fingerprint verification */}
+        {/* PIN Reset Modal (Email OTP or local Fingerprint fallback) */}
         <RNModal
           visible={resetPinModalVisible}
           animationType="fade"
           transparent
+          statusBarTranslucent
           onRequestClose={() => setResetPinModalVisible(false)}
         >
-          <View style={styles.alertDialogOverlay}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+            style={styles.alertDialogOverlay}
+          >
+            <TouchableOpacity
+              style={StyleSheet.absoluteFill}
+              activeOpacity={1}
+              onPress={() => setResetPinModalVisible(false)}
+            />
             <View style={[styles.alertDialogCard, { backgroundColor: '#FFFFFF', borderColor: '#D8DFE8' }]}>
+              <TouchableOpacity
+                style={styles.dialogCloseCornerBtn}
+                onPress={() => setResetPinModalVisible(false)}
+                activeOpacity={0.7}
+              >
+                <Icon name="x" size={16} color="#5A6577" />
+              </TouchableOpacity>
               <View style={styles.alertDialogIconWrap}>
                 <Icon name="lock" size={24} color="#00b377" />
               </View>
-              <Text style={[styles.alertDialogTitle, { color: '#151922' }]}>Set New 6-Digit PIN</Text>
-              <Text style={[styles.alertDialogBody, { color: '#5A6577' }]}>
-                Verified for {resetPinUser?.email || 'your account'}. Choose a new 6-digit PIN.
-              </Text>
 
-              {resetPinError ? (
-                <View style={[styles.lockErrorBox, { marginTop: 12 }]}>
-                  <Text style={styles.lockErrorText}>{resetPinError}</Text>
-                </View>
-              ) : null}
-
-              <TextInput
-                style={[styles.formInput, { width: '100%', marginTop: 14, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
-                placeholder="New 6-digit PIN"
-                placeholderTextColor="#8E9AA8"
-                keyboardType="number-pad"
-                maxLength={6}
-                secureTextEntry
-                value={resetNewPin}
-                onChangeText={(t) => {
-                  setResetNewPin(t.replace(/[^0-9]/g, ''));
-                  if (resetPinError) setResetPinError('');
-                }}
-              />
-              <TextInput
-                style={[styles.formInput, { width: '100%', marginTop: 10, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
-                placeholder="Confirm 6-digit PIN"
-                placeholderTextColor="#8E9AA8"
-                keyboardType="number-pad"
-                maxLength={6}
-                secureTextEntry
-                value={resetConfirmPin}
-                onChangeText={(t) => {
-                  setResetConfirmPin(t.replace(/[^0-9]/g, ''));
-                  if (resetPinError) setResetPinError('');
-                }}
-              />
-
-              <View style={{ width: '100%', gap: 8, marginTop: 16 }}>
-                <TouchableOpacity
-                  style={[styles.primaryBtn, { backgroundColor: '#151922' }, isResettingPin && { opacity: 0.7 }]}
-                  onPress={handleConfirmPinReset}
-                  disabled={isResettingPin}
-                >
-                  <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>
-                    {isResettingPin ? 'Updating PIN...' : 'Save New PIN'}
+              {resetStep === 'email' && (
+                <>
+                  <Text style={[styles.alertDialogTitle, { color: '#151922' }]}>Reset Your PIN</Text>
+                  <Text style={[styles.alertDialogBody, { color: '#5A6577' }]}>
+                    Enter your account email and we will send you a 6-digit verification code.
                   </Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }]}
-                  onPress={() => setResetPinModalVisible(false)}
-                >
-                  <Text style={[styles.secondaryBtnText, { color: '#5A6577' }]}>Cancel</Text>
-                </TouchableOpacity>
-              </View>
+
+                  {resetPinError ? (
+                    <View style={[styles.lockErrorBox, { marginTop: 12 }]}>
+                      <Text style={styles.lockErrorText}>{resetPinError}</Text>
+                    </View>
+                  ) : null}
+
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 14, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
+                    placeholder="Email address"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="email-address"
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    value={resetEmail}
+                    onChangeText={(t) => {
+                      setResetEmail(t);
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+
+                  <View style={{ width: '100%', gap: 8, marginTop: 16 }}>
+                    <TouchableOpacity
+                      style={[styles.primaryBtn, { backgroundColor: '#151922' }, isSendingOtp && { opacity: 0.7 }]}
+                      onPress={handleSendResetOtp}
+                      disabled={isSendingOtp}
+                    >
+                      <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>
+                        {isSendingOtp ? 'Sending Code...' : 'Send 6-Digit Code'}
+                      </Text>
+                    </TouchableOpacity>
+
+                    {biometricAvailable && resetPinUser ? (
+                      <TouchableOpacity
+                        style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }]}
+                        onPress={handleSwitchToFingerprintReset}
+                      >
+                        <Text style={[styles.secondaryBtnText, { color: '#151922' }]}>
+                          Or reset with {biometricLabel}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null}
+
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }]}
+                      onPress={() => setResetPinModalVisible(false)}
+                    >
+                      <Text style={[styles.secondaryBtnText, { color: '#5A6577' }]}>Cancel</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+
+              {resetStep === 'verify' && (
+                <>
+                  <Text style={[styles.alertDialogTitle, { color: '#151922' }]}>Enter Email Code</Text>
+                  <Text style={[styles.alertDialogBody, { color: '#5A6577' }]}>
+                    Enter the 6-digit code sent to {resetEmail.trim().toLowerCase()} and choose a new PIN.
+                  </Text>
+
+                  {resetPinError ? (
+                    <View style={[styles.lockErrorBox, { marginTop: 12 }]}>
+                      <Text style={styles.lockErrorText}>{resetPinError}</Text>
+                    </View>
+                  ) : null}
+
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 14, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8', textAlign: 'center', letterSpacing: 6, fontWeight: '700' }]}
+                    placeholder="6-digit email code"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    value={resetOtp}
+                    onChangeText={(t) => {
+                      setResetOtp(t.replace(/[^0-9]/g, ''));
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 10, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
+                    placeholder="New 6-digit PIN"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    secureTextEntry
+                    value={resetNewPin}
+                    onChangeText={(t) => {
+                      setResetNewPin(t.replace(/[^0-9]/g, ''));
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 10, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
+                    placeholder="Confirm new PIN"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    secureTextEntry
+                    value={resetConfirmPin}
+                    onChangeText={(t) => {
+                      setResetConfirmPin(t.replace(/[^0-9]/g, ''));
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+
+                  <View style={{ width: '100%', gap: 8, marginTop: 16 }}>
+                    <TouchableOpacity
+                      style={[styles.primaryBtn, { backgroundColor: '#151922' }, isResettingPin && { opacity: 0.7 }]}
+                      onPress={handleConfirmOtpPinReset}
+                      disabled={isResettingPin}
+                    >
+                      <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>
+                        {isResettingPin ? 'Verifying & Restoring...' : 'Verify & Reset PIN'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }, (otpResendSeconds > 0 || isSendingOtp) && { opacity: 0.6 }]}
+                      onPress={handleSendResetOtp}
+                      disabled={otpResendSeconds > 0 || isSendingOtp}
+                    >
+                      <Text style={[styles.secondaryBtnText, { color: '#151922' }]}>
+                        {otpResendSeconds > 0 ? `Resend code (${otpResendSeconds}s)` : 'Resend code'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }]}
+                      onPress={() => setResetPinModalVisible(false)}
+                    >
+                      <Text style={[styles.secondaryBtnText, { color: '#5A6577' }]}>Cancel</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
+
+              {resetStep === 'fingerprint' && (
+                <>
+                  <Text style={[styles.alertDialogTitle, { color: '#151922' }]}>Set New 6-Digit PIN</Text>
+                  <Text style={[styles.alertDialogBody, { color: '#5A6577' }]}>
+                    Verified for {resetPinUser?.email || 'your account'}. Choose a new 6-digit PIN.
+                  </Text>
+
+                  {resetPinError ? (
+                    <View style={[styles.lockErrorBox, { marginTop: 12 }]}>
+                      <Text style={styles.lockErrorText}>{resetPinError}</Text>
+                    </View>
+                  ) : null}
+
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 14, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
+                    placeholder="New 6-digit PIN"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    secureTextEntry
+                    value={resetNewPin}
+                    onChangeText={(t) => {
+                      setResetNewPin(t.replace(/[^0-9]/g, ''));
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+                  <TextInput
+                    style={[styles.formInput, { width: '100%', marginTop: 10, backgroundColor: '#F3F6FA', color: '#151922', borderColor: '#D8DFE8' }]}
+                    placeholder="Confirm 6-digit PIN"
+                    placeholderTextColor="#8E9AA8"
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    secureTextEntry
+                    value={resetConfirmPin}
+                    onChangeText={(t) => {
+                      setResetConfirmPin(t.replace(/[^0-9]/g, ''));
+                      if (resetPinError) setResetPinError('');
+                    }}
+                  />
+
+                  <View style={{ width: '100%', gap: 8, marginTop: 16 }}>
+                    <TouchableOpacity
+                      style={[styles.primaryBtn, { backgroundColor: '#151922' }, isResettingPin && { opacity: 0.7 }]}
+                      onPress={handleConfirmPinReset}
+                      disabled={isResettingPin}
+                    >
+                      <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>
+                        {isResettingPin ? 'Updating PIN...' : 'Save New PIN'}
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={[styles.secondaryBtn, { backgroundColor: '#F3F6FA', borderColor: '#D8DFE8' }]}
+                      onPress={() => setResetPinModalVisible(false)}
+                    >
+                      <Text style={[styles.secondaryBtnText, { color: '#5A6577' }]}>Cancel</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              )}
             </View>
-          </View>
+          </KeyboardAvoidingView>
         </RNModal>
+        <AppDialogModal config={dialog} theme={lightTheme} onDismiss={closeDialog} />
       </KeyboardAvoidingView>
     );
   }
@@ -2335,6 +2794,7 @@ function MainApp() {
             </TouchableOpacity>
           </View>
         </ScrollView>
+        <AppDialogModal config={dialog} theme={lightTheme} onDismiss={closeDialog} />
       </KeyboardAvoidingView>
     );
   }
@@ -2475,14 +2935,16 @@ function MainApp() {
           <TouchableOpacity
             style={styles.lockSignOutBtn}
             onPress={() => {
-              Alert.alert(
-                'Sign Out?',
-                'Signing out will clear scheduled reminders on this phone.',
-                [
-                  { text: 'Cancel', style: 'cancel' },
-                  { text: 'Sign Out', style: 'destructive', onPress: handleSignOut },
-                ]
-              );
+              showDialog({
+                title: 'Sign out?',
+                message: 'Signing out clears scheduled reminders on this phone.',
+                tone: 'danger',
+                icon: 'lock',
+                actions: [
+                  { label: 'Cancel', variant: 'secondary' },
+                  { label: 'Sign out', variant: 'danger', onPress: handleSignOut },
+                ],
+              });
             }}
           >
             <Text style={[styles.lockSignOutText, { color: theme.text3 }]}>
@@ -2490,6 +2952,7 @@ function MainApp() {
             </Text>
           </TouchableOpacity>
         </ScrollView>
+        <AppDialogModal config={dialog} theme={theme} onDismiss={closeDialog} />
       </KeyboardAvoidingView>
     );
   }
@@ -3227,78 +3690,43 @@ function MainApp() {
 
       {/* ========================================================================= */}
       {/* MODAL 1: PLUS (+) ADD FLOW                                                */}
-      {/* Step 1: Choose Subscription vs Warranty                                   */}
-      {/* Step 2: Choose Scan vs Manual                                              */}
-      {/* Step 3: Review / Input -> Confirm -> Save directly to respective tab      */}
       {/* ========================================================================= */}
-      <RNModal
+      <AppSheet
         visible={activeModal === 'add'}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setActiveModal(null)}
+        onClose={() => {
+          setEditingItemId(null);
+          setActiveModal(null);
+        }}
+        title={
+          editingItemId
+            ? `Edit ${addType === 'subscription' ? 'subscription' : 'warranty'}`
+            : addFlowStep === 'category'
+            ? 'Add item'
+            : addFlowStep === 'method'
+            ? `Add ${addType === 'subscription' ? 'subscription' : 'warranty'}`
+            : 'Check details'
+        }
+        subtitle={
+          editingItemId
+            ? 'Update details below'
+            : addFlowStep === 'category'
+            ? 'Choose what to track'
+            : addFlowStep === 'method'
+            ? 'Choose how to add it'
+            : 'Make sure everything looks right'
+        }
+        onBack={
+          addFlowStep !== 'category' && !editingItemId
+            ? () => setAddFlowStep(addFlowStep === 'review' ? 'method' : 'category')
+            : undefined
+        }
+        theme={theme}
+        maxHeight={Math.min(height * 0.9, 740)}
+        bottomInset={insets.bottom}
+        keyboardAvoiding
+        overlayDialog={dialog}
+        onDismissDialog={closeDialog}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.modalOverlay}
-        >
-          <TouchableOpacity
-            style={styles.modalBackdropDismiss}
-            activeOpacity={1}
-            onPress={() => setActiveModal(null)}
-          />
-          <View
-            style={[
-              styles.sheetContent,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-                maxHeight: Math.min(height * 0.9, 740),
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
-          >
-            {/* Sheet Header */}
-            <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                {addFlowStep !== 'category' && !editingItemId && (
-                  <TouchableOpacity
-                    onPress={() => setAddFlowStep(addFlowStep === 'review' ? 'method' : 'category')}
-                    style={{ padding: 4 }}
-                  >
-                    <Icon name="arrowLeft" size={20} color={theme.text} />
-                  </TouchableOpacity>
-                )}
-                <View>
-                  <Text style={[styles.sheetTitle, { color: theme.text }]}>
-                    {editingItemId
-                      ? `Edit ${addType === 'subscription' ? 'subscription' : 'warranty'}`
-                      : addFlowStep === 'category'
-                      ? 'Add item'
-                      : addFlowStep === 'method'
-                      ? `Add ${addType === 'subscription' ? 'subscription' : 'warranty'}`
-                      : 'Check details'}
-                  </Text>
-                  <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                    {editingItemId
-                      ? 'Update details below'
-                      : addFlowStep === 'category'
-                      ? 'Choose what to track'
-                      : addFlowStep === 'method'
-                      ? 'Choose how to add it'
-                      : 'Make sure everything looks right'}
-                  </Text>
-                </View>
-              </View>
-              <TouchableOpacity
-                onPress={() => {
-                  setEditingItemId(null);
-                  setActiveModal(null);
-                }}
-                style={{ padding: 6 }}
-              >
-                <Icon name="x" size={20} color={theme.text2} />
-              </TouchableOpacity>
-            </View>
 
             <ScrollView contentContainerStyle={{ padding: 20 }} keyboardShouldPersistTaps="handled" {...noScrollProps}>
               {/* STEP 1: CHOOSE CATEGORY (Subscription vs Warranty) */}
@@ -3794,50 +4222,27 @@ function MainApp() {
                 </View>
               )}
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </RNModal>
+      </AppSheet>
 
       {/* ========================================================================= */}
       {/* MODAL 2: WARRANTY DETAILS SHEET (Clickable view, record & reminders)      */}
       {/* ========================================================================= */}
-      <RNModal
+      <AppSheet
         visible={activeModal === 'warDetail' && selectedWarranty !== null}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setActiveModal(null)}
+        onClose={() => setActiveModal(null)}
+        title={selectedWarranty?.itemName || 'Warranty'}
+        subtitle={
+          selectedWarranty?.brand && selectedWarranty.brand !== 'General'
+            ? selectedWarranty.brand
+            : 'Warranty'
+        }
+        theme={theme}
+        maxHeight={Math.min(height * 0.88, 620)}
+        bottomInset={insets.bottom}
+        overlayDialog={dialog}
+        onDismissDialog={closeDialog}
       >
-        <View style={styles.modalOverlay}>
-          <TouchableOpacity
-            style={styles.modalBackdropDismiss}
-            activeOpacity={1}
-            onPress={() => setActiveModal(null)}
-          />
-          <View
-            style={[
-              styles.sheetContent,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-                maxHeight: Math.min(height * 0.88, 620),
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
-          >
             {selectedWarranty && (
-              <>
-                <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
-                  <View>
-                    <Text style={[styles.sheetTitle, { color: theme.text }]}>{selectedWarranty.itemName}</Text>
-                    <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                      {selectedWarranty.brand && selectedWarranty.brand !== 'General' ? selectedWarranty.brand : 'Warranty'}
-                    </Text>
-                  </View>
-                  <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
-                    <Icon name="x" size={20} color={theme.text2} />
-                  </TouchableOpacity>
-                </View>
-
                 <ScrollView contentContainerStyle={{ padding: 20 }} {...noScrollProps}>
                   {/* Status Banner */}
                   <View style={[styles.warDetailStatusBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
@@ -3996,10 +4401,20 @@ function MainApp() {
                     style={[styles.deleteBtn, { marginTop: 12 }, isDeletingRecord && { opacity: 0.6 }]}
                     disabled={isDeletingRecord}
                     onPress={() => {
-                      Alert.alert('Delete warranty', 'Remove this warranty and its receipt?', [
-                        { text: 'Cancel', style: 'cancel' },
-                        { text: 'Delete', style: 'destructive', onPress: () => handleDeleteWarranty(selectedWarranty.id) },
-                      ]);
+                      showDialog({
+                        title: 'Delete warranty?',
+                        message: 'Remove this warranty record and its saved receipt?',
+                        tone: 'danger',
+                        icon: 'trash',
+                        actions: [
+                          { label: 'Cancel', variant: 'secondary' },
+                          {
+                            label: 'Delete',
+                            variant: 'danger',
+                            onPress: () => handleDeleteWarranty(selectedWarranty.id),
+                          },
+                        ],
+                      });
                     }}
                   >
                     {isDeletingRecord ? (
@@ -4012,52 +4427,28 @@ function MainApp() {
                     )}
                   </TouchableOpacity>
                 </ScrollView>
-              </>
             )}
-          </View>
-        </View>
-      </RNModal>
+      </AppSheet>
 
       {/* ========================================================================= */}
       {/* MODAL 3: SUBSCRIPTION DETAIL SHEET                                        */}
       {/* ========================================================================= */}
-      <RNModal
+      <AppSheet
         visible={activeModal === 'subDetail' && selectedSub !== null}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setActiveModal(null)}
+        onClose={() => setActiveModal(null)}
+        title={selectedSub?.name || 'Subscription'}
+        subtitle={
+          selectedSub
+            ? `${selectedSub.category} · Next bill ${formatHumanDate(selectedSub.nextBillingDate)}`
+            : undefined
+        }
+        theme={theme}
+        maxHeight={Math.min(height * 0.88, 620)}
+        bottomInset={insets.bottom}
+        overlayDialog={dialog}
+        onDismissDialog={closeDialog}
       >
-        <View style={styles.modalOverlay}>
-          <TouchableOpacity
-            style={styles.modalBackdropDismiss}
-            activeOpacity={1}
-            onPress={() => setActiveModal(null)}
-          />
-          <View
-            style={[
-              styles.sheetContent,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-                maxHeight: Math.min(height * 0.88, 620),
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
-          >
             {selectedSub && (
-              <>
-                <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
-                  <View>
-                    <Text style={[styles.sheetTitle, { color: theme.text }]}>{selectedSub.name}</Text>
-                    <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                      {selectedSub.category} · Next bill {formatHumanDate(selectedSub.nextBillingDate)}
-                    </Text>
-                  </View>
-                  <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
-                    <Icon name="x" size={20} color={theme.text2} />
-                  </TouchableOpacity>
-                </View>
-
                 <ScrollView contentContainerStyle={{ padding: 20 }} {...noScrollProps}>
                   <View style={{ flexDirection: 'row', gap: 12, marginTop: 4 }}>
                     <View style={[styles.detailCostBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
@@ -4162,10 +4553,20 @@ function MainApp() {
                       style={[styles.deleteBtn, { marginTop: 2 }, isDeletingRecord && { opacity: 0.6 }]}
                       disabled={isDeletingRecord}
                       onPress={() => {
-                        Alert.alert('Delete subscription', 'Remove this subscription?', [
-                          { text: 'Cancel', style: 'cancel' },
-                          { text: 'Delete', style: 'destructive', onPress: () => handleDeleteSubscription(selectedSub.id) },
-                        ]);
+                        showDialog({
+                          title: 'Delete subscription?',
+                          message: 'Remove this subscription and its scheduled reminders?',
+                          tone: 'danger',
+                          icon: 'trash',
+                          actions: [
+                            { label: 'Cancel', variant: 'secondary' },
+                            {
+                              label: 'Delete',
+                              variant: 'danger',
+                              onPress: () => handleDeleteSubscription(selectedSub.id),
+                            },
+                          ],
+                        });
                       }}
                     >
                       {isDeletingRecord ? (
@@ -4179,49 +4580,27 @@ function MainApp() {
                     </TouchableOpacity>
                   </View>
                 </ScrollView>
-              </>
             )}
-          </View>
-        </View>
-      </RNModal>
+      </AppSheet>
 
       {/* ========================================================================= */}
       {/* MODAL 4: NOTIFICATIONS SHEET                                              */}
       {/* ========================================================================= */}
-      <RNModal
+      <AppSheet
         visible={activeModal === 'notifications'}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setActiveModal(null)}
+        onClose={() => setActiveModal(null)}
+        title="Notifications"
+        subtitle={
+          unreadCount > 0
+            ? `${unreadCount} unread alert${unreadCount > 1 ? 's' : ''}`
+            : 'All caught up'
+        }
+        theme={theme}
+        maxHeight={Math.min(height * 0.88, 620)}
+        bottomInset={insets.bottom}
+        overlayDialog={dialog}
+        onDismissDialog={closeDialog}
       >
-        <View style={styles.modalOverlay}>
-          <TouchableOpacity
-            style={styles.modalBackdropDismiss}
-            activeOpacity={1}
-            onPress={() => setActiveModal(null)}
-          />
-          <View
-            style={[
-              styles.sheetContent,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-                maxHeight: Math.min(height * 0.88, 620),
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
-          >
-            <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
-              <View>
-                <Text style={[styles.sheetTitle, { color: theme.text }]}>Notifications</Text>
-                <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                  {unreadCount > 0 ? `${unreadCount} unread alert${unreadCount > 1 ? 's' : ''}` : 'All caught up'}
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
-                <Icon name="x" size={20} color={theme.text2} />
-              </TouchableOpacity>
-            </View>
 
             <ScrollView contentContainerStyle={{ padding: 20 }} {...noScrollProps}>
               <View style={[styles.reminderNoticeBox, { backgroundColor: theme.surface2, borderColor: theme.line, marginBottom: 12, justifyContent: 'space-between' }]}>
@@ -4292,50 +4671,23 @@ function MainApp() {
                 )}
               </View>
             </ScrollView>
-          </View>
-        </View>
-      </RNModal>
+      </AppSheet>
 
       {/* ========================================================================= */}
       {/* MODAL 5: SETTINGS & ACCOUNT SHEET                                         */}
       {/* ========================================================================= */}
-      <RNModal
+      <AppSheet
         visible={activeModal === 'settings'}
-        animationType="slide"
-        transparent
-        onRequestClose={() => setActiveModal(null)}
+        onClose={() => setActiveModal(null)}
+        title="Settings"
+        subtitle={authUser?.email || 'Account'}
+        theme={theme}
+        maxHeight={Math.min(height * 0.9, 720)}
+        bottomInset={insets.bottom}
+        keyboardAvoiding
+        overlayDialog={dialog}
+        onDismissDialog={closeDialog}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-          style={styles.modalOverlay}
-        >
-          <TouchableOpacity
-            style={styles.modalBackdropDismiss}
-            activeOpacity={1}
-            onPress={() => setActiveModal(null)}
-          />
-          <View
-            style={[
-              styles.sheetContent,
-              {
-                backgroundColor: theme.surface,
-                borderColor: theme.line,
-                maxHeight: Math.min(height * 0.9, 720),
-                paddingBottom: Math.max(insets.bottom, 16),
-              },
-            ]}
-          >
-            <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
-              <View>
-                <Text style={[styles.sheetTitle, { color: theme.text }]}>Settings</Text>
-                <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                  {authUser?.email || 'Account'}
-                </Text>
-              </View>
-              <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
-                <Icon name="x" size={20} color={theme.text2} />
-              </TouchableOpacity>
-            </View>
 
             <ScrollView contentContainerStyle={{ padding: 20 }} keyboardShouldPersistTaps="handled" {...noScrollProps}>
               {/* Account Card */}
@@ -4471,10 +4823,13 @@ function MainApp() {
                   style={styles.settingRow}
                   onPress={async () => {
                     if (!biometricAvailable) {
-                      Alert.alert(
-                        'Fingerprint Not Enrolled',
-                        'Add a fingerprint in your phone Security Settings to unlock SWT with biometrics.'
-                      );
+                      showDialog({
+                        title: 'Fingerprint Not Enrolled',
+                        message: 'Add a fingerprint in your phone Security Settings to unlock SWT with biometrics.',
+                        tone: 'info',
+                        icon: 'fingerprint',
+                        actions: [{ label: 'OK', variant: 'primary' }],
+                      });
                       return;
                     }
                     const nextBio = settings.biometricsEnabled === false;
@@ -4674,6 +5029,7 @@ function MainApp() {
                   onPress={async () => {
                     if (!authUser) return;
                     setCloudSyncStatus('syncing');
+                    setCloudSyncNote('');
                     try {
                       const res = await syncService.syncAll(authUser);
                       setSubscriptions(res.subscriptions);
@@ -4681,10 +5037,12 @@ function MainApp() {
                       setHasPendingSync(await syncService.hasPendingTasks(authUser.id));
                       if (res.isOnline) {
                         setCloudSyncStatus('synced');
+                        setCloudSyncNote('');
                         showToast('Synced to cloud');
                       } else {
                         setCloudSyncStatus('device');
-                        showToast('Saved on this phone');
+                        setCloudSyncNote(res.errorReason || '');
+                        showToast(res.errorReason || 'Saved on this phone');
                       }
                     } catch {
                       setCloudSyncStatus('device');
@@ -4692,12 +5050,14 @@ function MainApp() {
                     }
                   }}
                 >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, paddingRight: 10 }}>
                     <Icon name="refresh" size={18} color="#00e599" />
-                    <View>
+                    <View style={{ flex: 1 }}>
                       <Text style={[styles.settingRowTitle, { color: theme.text }]}>Cloud sync</Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
-                        Sync subscriptions, warranties, and receipts
+                        {cloudSyncStatus === 'device' && cloudSyncNote
+                          ? cloudSyncNote
+                          : 'Sync subscriptions, warranties, and receipts'}
                       </Text>
                     </View>
                   </View>
@@ -4736,14 +5096,16 @@ function MainApp() {
                 <TouchableOpacity
                   style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line }]}
                   onPress={() => {
-                    Alert.alert(
-                      'Sign out?',
-                      'Signing out clears scheduled reminders on this phone.',
-                      [
-                        { text: 'Cancel', style: 'cancel' },
-                        { text: 'Sign out', style: 'destructive', onPress: handleSignOut },
-                      ]
-                    );
+                    showDialog({
+                      title: 'Sign out?',
+                      message: 'Signing out clears scheduled reminders on this phone.',
+                      tone: 'danger',
+                      icon: 'lock',
+                      actions: [
+                        { label: 'Cancel', variant: 'secondary' },
+                        { label: 'Sign out', variant: 'danger', onPress: handleSignOut },
+                      ],
+                    });
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
@@ -4757,9 +5119,7 @@ function MainApp() {
                 Your items and receipts stay private to your account.
               </Text>
             </ScrollView>
-          </View>
-        </KeyboardAvoidingView>
-      </RNModal>
+      </AppSheet>
 
       {/* ========================================================================= */}
       {/* MODAL 6: ACTIVE REMINDER ALERT (Snooze / Cancel / Jump to Item)           */}
@@ -4768,10 +5128,23 @@ function MainApp() {
         visible={activeReminderAlert !== null}
         animationType="fade"
         transparent
+        statusBarTranslucent
         onRequestClose={() => setActiveReminderAlert(null)}
       >
         <View style={styles.alertDialogOverlay}>
+          <TouchableOpacity
+            style={StyleSheet.absoluteFill}
+            activeOpacity={1}
+            onPress={() => setActiveReminderAlert(null)}
+          />
           <View style={[styles.alertDialogCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+            <TouchableOpacity
+              style={[styles.dialogCloseCornerBtn, { backgroundColor: theme.surface2 }]}
+              onPress={() => setActiveReminderAlert(null)}
+              activeOpacity={0.7}
+            >
+              <Icon name="x" size={16} color={theme.text2} />
+            </TouchableOpacity>
             <View style={styles.alertDialogIconWrap}>
               <Icon name="bell" size={26} color="#00e599" />
             </View>
@@ -4907,6 +5280,12 @@ function MainApp() {
           </View>
         </View>
       </RNModal>
+
+      <AppDialogModal
+        config={activeModal === null ? dialog : null}
+        theme={theme}
+        onDismiss={closeDialog}
+      />
     </View>
   );
 }
@@ -5599,40 +5978,6 @@ const styles = StyleSheet.create({
     elevation: 6,
   },
 
-  // MODALS & SHEETS
-  modalOverlay: {
-    flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.65)',
-    justifyContent: 'flex-end',
-  },
-  modalBackdropDismiss: {
-    flex: 1,
-    width: '100%',
-  },
-  sheetContent: {
-    borderTopLeftRadius: 24,
-    borderTopRightRadius: 24,
-    borderWidth: 1,
-    borderBottomWidth: 0,
-    overflow: 'hidden',
-  },
-  sheetHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingHorizontal: 20,
-    paddingVertical: 16,
-    borderBottomWidth: 1,
-  },
-  sheetTitle: {
-    fontSize: 17,
-    fontWeight: '700',
-  },
-  sheetSubtitle: {
-    fontSize: 12,
-    marginTop: 2,
-  },
-
   // ADD FLOW CARDS
   flowChoiceCard: {
     flexDirection: 'row',
@@ -6059,10 +6404,22 @@ const styles = StyleSheet.create({
   },
   alertDialogCard: {
     width: '100%',
-    maxWidth: 380,
+    maxWidth: 360,
     borderRadius: 22,
     borderWidth: 1,
     padding: 22,
+    alignItems: 'center',
+    position: 'relative',
+  },
+  dialogCloseCornerBtn: {
+    position: 'absolute',
+    top: 14,
+    right: 14,
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: '#F3F6FA',
+    justifyContent: 'center',
     alignItems: 'center',
   },
   alertDialogIconWrap: {
