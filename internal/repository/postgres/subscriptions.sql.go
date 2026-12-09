@@ -21,11 +21,14 @@ INSERT INTO subscriptions (
     billing_cycle,
     next_billing_date,
     reminder_days_before,
-    reminder_time
+    reminder_time,
+    client_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
-RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+ON CONFLICT (user_id, client_id) WHERE client_id IS NOT NULL DO UPDATE
+SET updated_at = subscriptions.updated_at
+RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 `
 
 type CreateSubscriptionParams struct {
@@ -38,6 +41,7 @@ type CreateSubscriptionParams struct {
 	NextBillingDate    pgtype.Date    `json:"next_billing_date"`
 	ReminderDaysBefore int32          `json:"reminder_days_before"`
 	ReminderTime       string         `json:"reminder_time"`
+	ClientID           pgtype.Text    `json:"client_id"`
 }
 
 func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscriptionParams) (Subscription, error) {
@@ -51,6 +55,7 @@ func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscription
 		arg.NextBillingDate,
 		arg.ReminderDaysBefore,
 		arg.ReminderTime,
+		arg.ClientID,
 	)
 	var i Subscription
 	err := row.Scan(
@@ -67,6 +72,7 @@ func (q *Queries) CreateSubscription(ctx context.Context, arg CreateSubscription
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ReminderTime,
+		&i.ClientID,
 	)
 	return i, err
 }
@@ -90,7 +96,7 @@ func (q *Queries) DeleteSubscription(ctx context.Context, arg DeleteSubscription
 }
 
 const getSubscriptionByID = `-- name: GetSubscriptionByID :one
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 FROM subscriptions
 WHERE id = $1 AND user_id = $2
 `
@@ -117,15 +123,69 @@ func (q *Queries) GetSubscriptionByID(ctx context.Context, arg GetSubscriptionBy
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ReminderTime,
+		&i.ClientID,
 	)
 	return i, err
 }
 
+const getSubscriptionSummaryByUser = `-- name: GetSubscriptionSummaryByUser :many
+SELECT
+    currency,
+    COUNT(*)::int AS total_count,
+    COUNT(*) FILTER (WHERE is_active)::int AS active_count,
+    COALESCE(SUM(
+        CASE WHEN is_active THEN
+            CASE billing_cycle
+                WHEN 'weekly' THEN amount * (52.0 / 12.0)
+                WHEN 'monthly' THEN amount
+                WHEN 'quarterly' THEN amount / 3.0
+                WHEN 'yearly' THEN amount / 12.0
+                ELSE amount
+            END
+        ELSE 0 END
+    ), 0)::double precision AS monthly_burn
+FROM subscriptions
+WHERE user_id = $1
+GROUP BY currency
+`
+
+type GetSubscriptionSummaryByUserRow struct {
+	Currency    string  `json:"currency"`
+	TotalCount  int32   `json:"total_count"`
+	ActiveCount int32   `json:"active_count"`
+	MonthlyBurn float64 `json:"monthly_burn"`
+}
+
+func (q *Queries) GetSubscriptionSummaryByUser(ctx context.Context, userID pgtype.UUID) ([]GetSubscriptionSummaryByUserRow, error) {
+	rows, err := q.db.Query(ctx, getSubscriptionSummaryByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetSubscriptionSummaryByUserRow{}
+	for rows.Next() {
+		var i GetSubscriptionSummaryByUserRow
+		if err := rows.Scan(
+			&i.Currency,
+			&i.TotalCount,
+			&i.ActiveCount,
+			&i.MonthlyBurn,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getUpcomingRenewals = `-- name: GetUpcomingRenewals :many
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 FROM subscriptions
 WHERE is_active = TRUE
-  AND next_billing_date <= (CURRENT_DATE + (reminder_days_before * INTERVAL '1 day'))
+  AND (next_billing_date - reminder_days_before) <= CURRENT_DATE
   AND next_billing_date >= CURRENT_DATE
 `
 
@@ -152,6 +212,7 @@ func (q *Queries) GetUpcomingRenewals(ctx context.Context) ([]Subscription, erro
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ReminderTime,
+			&i.ClientID,
 		); err != nil {
 			return nil, err
 		}
@@ -179,7 +240,7 @@ SELECT
 FROM subscriptions s
 JOIN users u ON s.user_id = u.id
 WHERE s.is_active = TRUE
-  AND s.next_billing_date <= (CURRENT_DATE + (s.reminder_days_before * INTERVAL '1 day'))
+  AND (s.next_billing_date - s.reminder_days_before) <= CURRENT_DATE
   AND s.next_billing_date >= CURRENT_DATE
 `
 
@@ -230,7 +291,7 @@ func (q *Queries) GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomin
 }
 
 const listSubscriptionsByUser = `-- name: ListSubscriptionsByUser :many
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 FROM subscriptions
 WHERE user_id = $1
 ORDER BY next_billing_date ASC
@@ -259,6 +320,7 @@ func (q *Queries) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUI
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ReminderTime,
+			&i.ClientID,
 		); err != nil {
 			return nil, err
 		}
@@ -271,10 +333,10 @@ func (q *Queries) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUI
 }
 
 const listSubscriptionsByUserPaginated = `-- name: ListSubscriptionsByUserPaginated :many
-SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+SELECT id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 FROM subscriptions
 WHERE user_id = $1
-ORDER BY next_billing_date ASC
+ORDER BY next_billing_date ASC, id ASC
 LIMIT $2 OFFSET $3
 `
 
@@ -307,6 +369,7 @@ func (q *Queries) ListSubscriptionsByUserPaginated(ctx context.Context, arg List
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ReminderTime,
+			&i.ClientID,
 		); err != nil {
 			return nil, err
 		}
@@ -332,7 +395,7 @@ SET
     is_active = COALESCE($9, is_active),
     updated_at = NOW()
 WHERE id = $10 AND user_id = $11
-RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time
+RETURNING id, user_id, name, category, amount, currency, billing_cycle, next_billing_date, reminder_days_before, is_active, created_at, updated_at, reminder_time, client_id
 `
 
 type UpdateSubscriptionParams struct {
@@ -378,6 +441,7 @@ func (q *Queries) UpdateSubscription(ctx context.Context, arg UpdateSubscription
 		&i.CreatedAt,
 		&i.UpdatedAt,
 		&i.ReminderTime,
+		&i.ClientID,
 	)
 	return i, err
 }
