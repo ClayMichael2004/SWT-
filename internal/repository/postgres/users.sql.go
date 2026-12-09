@@ -11,6 +11,72 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const consumePasswordResetOTPIfValid = `-- name: ConsumePasswordResetOTPIfValid :one
+UPDATE password_reset_otps
+SET consumed_at = NOW()
+WHERE id = $1
+  AND consumed_at IS NULL
+  AND expires_at > NOW()
+  AND attempts < 5
+RETURNING id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at
+`
+
+func (q *Queries) ConsumePasswordResetOTPIfValid(ctx context.Context, id pgtype.UUID) (PasswordResetOtp, error) {
+	row := q.db.QueryRow(ctx, consumePasswordResetOTPIfValid, id)
+	var i PasswordResetOtp
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Email,
+		&i.OtpHash,
+		&i.Attempts,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const createPasswordResetOTP = `-- name: CreatePasswordResetOTP :one
+INSERT INTO password_reset_otps (
+    user_id,
+    email,
+    otp_hash,
+    expires_at
+) VALUES (
+    $1, $2, $3, $4
+)
+RETURNING id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at
+`
+
+type CreatePasswordResetOTPParams struct {
+	UserID    pgtype.UUID        `json:"user_id"`
+	Email     string             `json:"email"`
+	OtpHash   string             `json:"otp_hash"`
+	ExpiresAt pgtype.Timestamptz `json:"expires_at"`
+}
+
+func (q *Queries) CreatePasswordResetOTP(ctx context.Context, arg CreatePasswordResetOTPParams) (PasswordResetOtp, error) {
+	row := q.db.QueryRow(ctx, createPasswordResetOTP,
+		arg.UserID,
+		arg.Email,
+		arg.OtpHash,
+		arg.ExpiresAt,
+	)
+	var i PasswordResetOtp
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Email,
+		&i.OtpHash,
+		&i.Attempts,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const createRefreshToken = `-- name: CreateRefreshToken :one
 INSERT INTO refresh_tokens (
     user_id,
@@ -76,6 +142,31 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (CreateU
 		&i.Currency,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getLatestActivePasswordResetOTPByEmail = `-- name: GetLatestActivePasswordResetOTPByEmail :one
+SELECT id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at
+FROM password_reset_otps
+WHERE email = $1
+  AND consumed_at IS NULL
+ORDER BY created_at DESC
+LIMIT 1
+`
+
+func (q *Queries) GetLatestActivePasswordResetOTPByEmail(ctx context.Context, email string) (PasswordResetOtp, error) {
+	row := q.db.QueryRow(ctx, getLatestActivePasswordResetOTPByEmail, email)
+	var i PasswordResetOtp
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Email,
+		&i.OtpHash,
+		&i.Attempts,
+		&i.ExpiresAt,
+		&i.ConsumedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -187,6 +278,48 @@ func (q *Queries) GetValidRefreshToken(ctx context.Context, tokenHash string) (R
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const incrementPasswordResetOTPAttempts = `-- name: IncrementPasswordResetOTPAttempts :one
+UPDATE password_reset_otps
+SET attempts = attempts + 1,
+    consumed_at = CASE WHEN attempts + 1 >= 5 THEN NOW() ELSE consumed_at END
+WHERE id = $1
+RETURNING attempts, consumed_at
+`
+
+type IncrementPasswordResetOTPAttemptsRow struct {
+	Attempts   int32              `json:"attempts"`
+	ConsumedAt pgtype.Timestamptz `json:"consumed_at"`
+}
+
+func (q *Queries) IncrementPasswordResetOTPAttempts(ctx context.Context, id pgtype.UUID) (IncrementPasswordResetOTPAttemptsRow, error) {
+	row := q.db.QueryRow(ctx, incrementPasswordResetOTPAttempts, id)
+	var i IncrementPasswordResetOTPAttemptsRow
+	err := row.Scan(&i.Attempts, &i.ConsumedAt)
+	return i, err
+}
+
+const invalidateActivePasswordResetOTPsByUser = `-- name: InvalidateActivePasswordResetOTPsByUser :exec
+UPDATE password_reset_otps
+SET consumed_at = NOW()
+WHERE user_id = $1 AND consumed_at IS NULL
+`
+
+func (q *Queries) InvalidateActivePasswordResetOTPsByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, invalidateActivePasswordResetOTPsByUser, userID)
+	return err
+}
+
+const pruneExpiredPasswordResetOTPs = `-- name: PruneExpiredPasswordResetOTPs :exec
+DELETE FROM password_reset_otps
+WHERE expires_at < NOW() - INTERVAL '1 day'
+   OR (consumed_at IS NOT NULL AND consumed_at < NOW() - INTERVAL '1 day')
+`
+
+func (q *Queries) PruneExpiredPasswordResetOTPs(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, pruneExpiredPasswordResetOTPs)
+	return err
 }
 
 const pruneExpiredRefreshTokens = `-- name: PruneExpiredRefreshTokens :exec
