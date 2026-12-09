@@ -19,8 +19,9 @@ import (
 )
 
 type WarrantyService struct {
-	repo    postgres.Querier
-	storage storage.StorageProvider
+	repo     postgres.Querier
+	txRunner TxRunner
+	storage  storage.StorageProvider
 }
 
 func NewWarrantyService(repo postgres.Querier, storageProvider storage.StorageProvider) *WarrantyService {
@@ -28,6 +29,18 @@ func NewWarrantyService(repo postgres.Querier, storageProvider storage.StoragePr
 		repo:    repo,
 		storage: storageProvider,
 	}
+}
+
+func (s *WarrantyService) WithTxRunner(txRunner TxRunner) *WarrantyService {
+	s.txRunner = txRunner
+	return s
+}
+
+func (s *WarrantyService) runInTx(ctx context.Context, fn func(q postgres.Querier) error) error {
+	if s.txRunner != nil {
+		return s.txRunner.RunInTx(ctx, fn)
+	}
+	return fn(s.repo)
 }
 
 type CreateWarrantyRequest struct {
@@ -44,6 +57,7 @@ type CreateWarrantyRequest struct {
 	SupportContact     string    `json:"support_contact,omitempty"`
 	SupportURL         string    `json:"support_url,omitempty"`
 	Notes              string    `json:"notes,omitempty"`
+	ClientID           string    `json:"client_id,omitempty" binding:"omitempty,max=100"`
 }
 
 type UpdateWarrantyRequest struct {
@@ -124,6 +138,7 @@ func (s *WarrantyService) CreateWarranty(ctx context.Context, userID uuid.UUID, 
 		SupportContact:     domain.TextToPgtype(req.SupportContact),
 		SupportUrl:         domain.TextToPgtype(req.SupportURL),
 		Notes:              domain.TextToPgtype(req.Notes),
+		ClientID:           domain.TextToPgtype(req.ClientID),
 	})
 	if err != nil {
 		return nil, err
@@ -187,24 +202,6 @@ func (s *WarrantyService) ListWarrantiesByUserPaginated(ctx context.Context, use
 }
 
 func (s *WarrantyService) UpdateWarranty(ctx context.Context, userID, warrantyID uuid.UUID, req UpdateWarrantyRequest) (*domain.Warranty, error) {
-	existing, err := s.GetWarrantyByID(ctx, userID, warrantyID)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate date ordering if either date is updated
-	effectivePurchase := existing.PurchaseDate
-	effectiveExpiry := existing.ExpiryDate
-	if req.PurchaseDate != nil {
-		effectivePurchase = *req.PurchaseDate
-	}
-	if req.ExpiryDate != nil {
-		effectiveExpiry = *req.ExpiryDate
-	}
-	if err := domain.ValidateWarrantyDates(effectivePurchase, effectiveExpiry); err != nil {
-		return nil, err
-	}
-
 	params := postgres.UpdateWarrantyParams{
 		ID:     domain.UUIDToPgtype(warrantyID),
 		UserID: domain.UUIDToPgtype(userID),
@@ -306,58 +303,96 @@ func (s *WarrantyService) UpdateWarranty(ctx context.Context, userID, warrantyID
 		params.Notes = domain.TextToPgtype(*req.Notes)
 	}
 
-	w, err := s.repo.UpdateWarranty(ctx, params)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, domain.ErrNotFound
+	var updated postgres.Warranty
+	var previousReceiptURL string
+	err := s.runInTx(ctx, func(q postgres.Querier) error {
+		existingRow, err := q.GetWarrantyByID(ctx, postgres.GetWarrantyByIDParams{
+			ID:     domain.UUIDToPgtype(warrantyID),
+			UserID: domain.UUIDToPgtype(userID),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrNotFound
+			}
+			return err
 		}
+
+		effectivePurchase := domain.PgtypeToDate(existingRow.PurchaseDate)
+		effectiveExpiry := domain.PgtypeToDate(existingRow.ExpiryDate)
+		if req.PurchaseDate != nil {
+			effectivePurchase = *req.PurchaseDate
+		}
+		if req.ExpiryDate != nil {
+			effectiveExpiry = *req.ExpiryDate
+		}
+		if err := domain.ValidateWarrantyDates(effectivePurchase, effectiveExpiry); err != nil {
+			return err
+		}
+
+		previousReceiptURL = domain.PgtypeToText(existingRow.ReceiptUrl)
+
+		w, err := q.UpdateWarranty(ctx, params)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return domain.ErrNotFound
+			}
+			return err
+		}
+		updated = w
+		return nil
+	})
+	if err != nil {
 		return nil, err
 	}
 
-	return mapWarrantyFromDB(w), nil
+	if req.ReceiptURL != nil && previousReceiptURL != "" && previousReceiptURL != strings.TrimSpace(*req.ReceiptURL) {
+		s.deleteOwnedReceiptAsync(userID, previousReceiptURL)
+	}
+
+	return mapWarrantyFromDB(updated), nil
 }
 
 func (s *WarrantyService) DeleteWarranty(ctx context.Context, userID, warrantyID uuid.UUID) error {
-	existing, err := s.GetWarrantyByID(ctx, userID, warrantyID)
-	if err != nil {
-		return err
-	}
-
-	rowsAffected, err := s.repo.DeleteWarranty(ctx, postgres.DeleteWarrantyParams{
+	receiptURL, err := s.repo.DeleteWarrantyReturning(ctx, postgres.DeleteWarrantyReturningParams{
 		ID:     domain.UUIDToPgtype(warrantyID),
 		UserID: domain.UUIDToPgtype(userID),
 	})
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return domain.ErrNotFound
+		}
 		return err
 	}
-	if rowsAffected == 0 {
-		return domain.ErrNotFound
-	}
 
-	// Securely clean up storage object if receipt URL is set and scoped to this tenant
-	if existing.ReceiptURL != "" && s.storage != nil {
-		expectedPrefix := fmt.Sprintf("receipts/%s/", userID.String())
-		if strings.Contains(existing.ReceiptURL, expectedPrefix) {
-			idx := strings.Index(existing.ReceiptURL, expectedPrefix)
-			key := existing.ReceiptURL[idx:]
-			// Strip query parameters or fragments
-			if qIdx := strings.IndexAny(key, "?#"); qIdx != -1 {
-				key = key[:qIdx]
-			}
-			// Ensure no path traversal and strictly scoped to tenant folder
-			if !strings.Contains(key, "..") && strings.HasPrefix(key, expectedPrefix) {
-				go func(storageKey string) {
-					delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					defer cancel()
-					if err := s.storage.DeleteObject(delCtx, storageKey); err != nil {
-						log.Printf("[STORAGE WARN] Failed to delete receipt object %q: %v", storageKey, err)
-					}
-				}(key)
-			}
-		}
+	if receiptStr := domain.PgtypeToText(receiptURL); receiptStr != "" {
+		s.deleteOwnedReceiptAsync(userID, receiptStr)
 	}
 
 	return nil
+}
+
+func (s *WarrantyService) deleteOwnedReceiptAsync(userID uuid.UUID, receiptURL string) {
+	if receiptURL == "" || s.storage == nil {
+		return
+	}
+	expectedPrefix := fmt.Sprintf("receipts/%s/", userID.String())
+	if !strings.Contains(receiptURL, expectedPrefix) {
+		return
+	}
+	idx := strings.Index(receiptURL, expectedPrefix)
+	key := receiptURL[idx:]
+	if qIdx := strings.IndexAny(key, "?#"); qIdx != -1 {
+		key = key[:qIdx]
+	}
+	if !strings.Contains(key, "..") && strings.HasPrefix(key, expectedPrefix) {
+		go func(storageKey string) {
+			delCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if err := s.storage.DeleteObject(delCtx, storageKey); err != nil {
+				log.Printf("[STORAGE WARN] Failed to delete receipt object %q: %v", storageKey, err)
+			}
+		}(key)
+	}
 }
 
 func (s *WarrantyService) GeneratePresignedUpload(ctx context.Context, userID uuid.UUID, filename, contentType string) (*PresignedUploadResponse, error) {

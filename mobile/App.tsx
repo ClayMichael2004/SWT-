@@ -22,12 +22,14 @@ import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider, useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
+import * as Network from 'expo-network';
 import * as Notifications from 'expo-notifications';
 import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 
 import { Icon } from './src/icons/Icon';
 import { DatePickerField } from './src/components/DatePickerField';
+import { LandingScreen } from './src/components/LandingScreen';
 import { darkTheme, lightTheme, Theme } from './src/theme/theme';
 import {
   BillingCycle,
@@ -67,7 +69,6 @@ import { syncService } from './src/services/syncService';
 import {
   AUTO_LOCK_OPTIONS,
   formatAutoLockLabel,
-  formatLastActiveAgo,
   shouldLockForInactivity,
 } from './src/services/sessionLock';
 import { injectGlobalScrollbarHiding, noScrollbarProps } from './src/utils/scrollStyles';
@@ -125,6 +126,32 @@ function formatScheduledDateLabel(date: Date): string {
   }
 }
 
+function formatHumanDate(dateStr?: string): string {
+  if (!dateStr) return '';
+  const d = parseLocalDate(dateStr, 0, 0);
+  if (!d) return dateStr;
+  try {
+    const sameYear = d.getFullYear() === new Date().getFullYear();
+    return d.toLocaleDateString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      ...(sameYear ? {} : { year: 'numeric' }),
+    });
+  } catch {
+    return dateStr;
+  }
+}
+
+function formatRelativeDays(days: number): string {
+  if (days < 0) {
+    const abs = Math.abs(days);
+    return `${abs}d overdue`;
+  }
+  if (days === 0) return 'Due today';
+  if (days === 1) return 'Tomorrow';
+  return `In ${days}d`;
+}
+
 function MainApp() {
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -180,10 +207,13 @@ function MainApp() {
   const [lockoutUntil, setLockoutUntil] = useState(0);
   const [lockoutRemainingSec, setLockoutRemainingSec] = useState(0);
   const [isUnlockingBio, setIsUnlockingBio] = useState(false);
-  const [lastActiveTimestamp, setLastActiveTimestamp] = useState<number | null>(null);
+  const [showLockPinInput, setShowLockPinInput] = useState(false);
+  const [hasPendingSync, setHasPendingSync] = useState(false);
 
   const suppressAutoLockRef = useRef(false);
   const autoPromptedLockRef = useRef(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wasOnlineRef = useRef<boolean | null>(null);
 
   // Search & Filter
   const [subFilter, setSubFilter] = useState<'All' | 'Active' | 'Paused'>('All');
@@ -242,12 +272,16 @@ function MainApp() {
 
   const theme: Theme = dark ? darkTheme : lightTheme;
 
-  // Show transient toast
+  // Show transient toast without race truncation
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
       setToastMessage(null);
-    }, 2800);
+      toastTimerRef.current = null;
+    }, 2600);
   };
 
   // Safe area top spacing with generous breathing room
@@ -338,24 +372,30 @@ function MainApp() {
     setIsUnlockingBio(true);
     setLockError('');
     try {
-      const res = await authenticateWithFingerprint('Unlock SWT with Fingerprint');
+      const res = await authenticateWithFingerprint('Unlock SWT');
       if (res.success) {
         await storage.saveLastActiveAt(Date.now());
         setIsAppLocked(false);
+        setShowLockPinInput(false);
         setLockPin('');
         setLockFailedAttempts(0);
         setLockoutUntil(0);
         setLockoutRemainingSec(0);
         showToast('Unlocked');
       } else if (res.error === 'not_enrolled' || res.error === 'not_available') {
-        setLockError('No fingerprint enrolled on this device. Enter your 6-digit PIN.');
+        setShowLockPinInput(true);
+        setLockError('No fingerprint enrolled. Enter your 6-digit PIN.');
       } else if (res.error === 'lockout') {
-        setLockError('Too many fingerprint attempts. Use your 6-digit PIN below.');
-      } else if (res.error !== 'user_cancel' && res.error !== 'app_cancel' && res.error !== 'system_cancel') {
-        setLockError('Fingerprint not recognized. Try again or enter your 6-digit PIN.');
+        setShowLockPinInput(true);
+        setLockError('Too many fingerprint attempts. Use your 6-digit PIN.');
+      } else if (res.error === 'user_cancel' || res.error === 'user_fallback') {
+        setShowLockPinInput(true);
+      } else if (res.error !== 'app_cancel' && res.error !== 'system_cancel') {
+        setLockError('Fingerprint not recognized. Try again or use PIN.');
       }
     } catch {
-      setLockError('Fingerprint prompt unavailable. Enter your 6-digit PIN.');
+      setShowLockPinInput(true);
+      setLockError('Fingerprint unavailable. Enter your 6-digit PIN.');
     } finally {
       setIsUnlockingBio(false);
     }
@@ -368,12 +408,13 @@ function MainApp() {
       return;
     }
     if (!lockPin || lockPin.length !== 6) {
-      setLockError('Please enter your 6-digit PIN.');
+      setLockError('Enter your 6-digit PIN.');
       return;
     }
     if (authUser && (await storage.verifyUserPinSecure(authUser, lockPin))) {
       await storage.saveLastActiveAt(Date.now());
       setIsAppLocked(false);
+      setShowLockPinInput(false);
       setLockPin('');
       setLockError('');
       setLockFailedAttempts(0);
@@ -389,9 +430,10 @@ function MainApp() {
         setLockoutUntil(until);
         setLockoutRemainingSec(30);
         setLockFailedAttempts(0);
-        setLockError('Too many incorrect attempts. Try again in 30s.');
+        setShowLockPinInput(true);
+        setLockError('Too many attempts. Try again in 30s.');
       } else {
-        setLockError(`Incorrect PIN (${5 - nextAttempts} attempt${5 - nextAttempts === 1 ? '' : 's'} left).`);
+        setLockError(`Incorrect PIN (${5 - nextAttempts} left).`);
       }
     }
   };
@@ -452,7 +494,6 @@ function MainApp() {
         setIsAuthenticated(true);
 
         const lastActiveAt = await storage.loadLastActiveAt();
-        setLastActiveTimestamp(lastActiveAt);
         const shouldLock = shouldLockForInactivity({
           lastActiveAt,
           autoLockMinutes: savedSettings.autoLockMinutes,
@@ -461,6 +502,7 @@ function MainApp() {
         });
         if (shouldLock) {
           autoPromptedLockRef.current = false;
+          setShowLockPinInput(false);
           setIsAppLocked(true);
         } else {
           setIsAppLocked(false);
@@ -468,12 +510,16 @@ function MainApp() {
         }
 
         // Load isolated user records locally first (instant, 0ms offline availability)
-        const localSubs = await storage.loadSubscriptions(auth.user.id);
-        const localWars = await storage.loadWarranties(auth.user.id);
-        const localNotifs = await notificationService.loadNotifications(auth.user.id);
+        const [localSubs, localWars, localNotifs, pending] = await Promise.all([
+          storage.loadSubscriptions(auth.user.id),
+          storage.loadWarranties(auth.user.id),
+          notificationService.loadNotifications(auth.user.id),
+          syncService.hasPendingTasks(auth.user.id),
+        ]);
         setSubscriptions(localSubs);
         setWarranties(localWars);
         setNotifications(localNotifs);
+        setHasPendingSync(pending);
 
         const armed = await notificationService.syncAllScheduledReminders(
           localSubs,
@@ -488,6 +534,7 @@ function MainApp() {
           if (res.isOnline) {
             setSubscriptions(res.subscriptions);
             setWarranties(res.warranties);
+            setHasPendingSync(await syncService.hasPendingTasks(auth.user!.id));
             const syncedCount = await notificationService.syncAllScheduledReminders(
               res.subscriptions,
               res.warranties,
@@ -518,6 +565,37 @@ function MainApp() {
     initializeApp();
   }, [initializeApp]);
 
+  // Helper to flush offline queue & sync records cleanly into React state
+  const runBackgroundSync = useCallback(
+    async (opts?: { forcePull?: boolean; showSyncedToast?: boolean }) => {
+      if (!authUser) return;
+      try {
+        const res = await syncService.syncIfNeeded(authUser, {
+          forcePull: opts?.forcePull,
+        });
+        const pendingNow = await syncService.hasPendingTasks(authUser.id);
+        setHasPendingSync(pendingNow);
+        if (res.isOnline && res.didSync) {
+          setSubscriptions(res.subscriptions);
+          setWarranties(res.warranties);
+          const syncedCount = await notificationService.syncAllScheduledReminders(
+            res.subscriptions,
+            res.warranties,
+            settings,
+            authUser.id
+          );
+          setScheduledAlarmsCount(syncedCount);
+          if (opts?.showSyncedToast && res.flushedCount > 0) {
+            showToast('Synced to cloud');
+          }
+        }
+      } catch {
+        // Silent in background
+      }
+    },
+    [authUser, settings]
+  );
+
   // Listen for AppState foregrounding + OS notification arrival / action taps
   useEffect(() => {
     if (Platform.OS === 'web') return;
@@ -542,11 +620,12 @@ function MainApp() {
             suppressAutoLock: suppressAutoLockRef.current,
           });
           if (shouldLock) {
-            setLastActiveTimestamp(lastActiveAt);
             autoPromptedLockRef.current = false;
+            setShowLockPinInput(false);
             setIsAppLocked(true);
           } else {
             await storage.saveLastActiveAt(Date.now());
+            runBackgroundSync({ showSyncedToast: true }).catch(() => {});
           }
         }
       }
@@ -626,7 +705,71 @@ function MainApp() {
       receivedSub.remove();
       responseSub.remove();
     };
-  }, [authUser?.id, isAppLocked, isAuthenticated, refreshAlarmStats, settings.autoLockMinutes]);
+  }, [authUser?.id, isAppLocked, isAuthenticated, refreshAlarmStats, runBackgroundSync, settings.autoLockMinutes]);
+
+  // Automatic sync as soon as connectivity returns
+  useEffect(() => {
+    if (Platform.OS === 'web' || !isAuthenticated || !authUser) return;
+
+    let active = true;
+    Network.getNetworkStateAsync()
+      .then((state) => {
+        if (!active) return;
+        wasOnlineRef.current = Boolean(state.isConnected) && state.isInternetReachable !== false;
+      })
+      .catch(() => {});
+
+    const netSub = Network.addNetworkStateListener((state) => {
+      const online = Boolean(state.isConnected) && state.isInternetReachable !== false;
+      const wasOnline = wasOnlineRef.current;
+      wasOnlineRef.current = online;
+      if (online && (wasOnline === false || hasPendingSync)) {
+        runBackgroundSync({ showSyncedToast: true }).catch(() => {});
+      }
+    });
+
+    return () => {
+      active = false;
+      netSub.remove();
+    };
+  }, [authUser, hasPendingSync, isAuthenticated, runBackgroundSync]);
+
+  // Bounded backoff retry strictly while offline changes remain queued (0 requests when idle)
+  useEffect(() => {
+    if (!isAuthenticated || !authUser || !hasPendingSync) return;
+
+    let cancelled = false;
+    let delayMs = 15_000;
+    let timer: ReturnType<typeof setTimeout>;
+
+    const attemptFlush = async () => {
+      if (cancelled) return;
+      try {
+        const res = await syncService.flushAndGetLatest(authUser);
+        if (cancelled) return;
+        if (res.isOnline) {
+          setSubscriptions(res.subscriptions);
+          setWarranties(res.warranties);
+          setHasPendingSync(res.remainingCount > 0);
+          if (res.processedCount > 0 && res.remainingCount === 0) {
+            showToast('Synced to cloud');
+          }
+        }
+      } catch {
+        // retry on backoff
+      }
+      if (!cancelled) {
+        delayMs = Math.min(60_000, delayMs * 2);
+        timer = setTimeout(attemptFlush, delayMs);
+      }
+    };
+
+    timer = setTimeout(attemptFlush, delayMs);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [authUser, hasPendingSync, isAuthenticated]);
 
   // Automatically trigger Fingerprint dialog once when the lock screen opens
   useEffect(() => {
@@ -1036,6 +1179,20 @@ function MainApp() {
     }
   };
 
+  const triggerSyncFlush = useCallback(async (user: AuthUser) => {
+    setHasPendingSync(true);
+    try {
+      const res = await syncService.flushAndGetLatest(user);
+      setHasPendingSync(res.remainingCount > 0);
+      if (res.isOnline) {
+        setSubscriptions(res.subscriptions);
+        setWarranties(res.warranties);
+      }
+    } catch {
+      // Queue remains persisted for automatic retry on reconnect
+    }
+  }, []);
+
   const handleSignOut = async () => {
     const currentAuth = await storage.loadAuth();
     if (currentAuth.tokens?.refresh_token) {
@@ -1047,6 +1204,8 @@ function MainApp() {
     api.setRefreshToken(null);
     setIsAuthenticated(false);
     setIsAppLocked(false);
+    setShowLockPinInput(false);
+    setHasPendingSync(false);
     setLockPin('');
     setLockError('');
     setLockFailedAttempts(0);
@@ -1058,7 +1217,7 @@ function MainApp() {
     setScheduledAlarmsCount(0);
     setAuthScreen('landing');
     setActiveModal(null);
-    showToast('Signed out successfully');
+    showToast('Signed out');
   };
 
   // Pull-to-refresh handler for authenticated screen
@@ -1069,6 +1228,7 @@ function MainApp() {
         const res = await syncService.syncAll(authUser);
         setSubscriptions(res.subscriptions);
         setWarranties(res.warranties);
+        setHasPendingSync(await syncService.hasPendingTasks(authUser.id));
         const localNotifs = await notificationService.loadNotifications(authUser.id);
         setNotifications(localNotifs);
         const armed = await notificationService.syncAllScheduledReminders(
@@ -1083,7 +1243,7 @@ function MainApp() {
         showToast('Up to date');
       }
     } catch {
-      showToast('Could not refresh records');
+      showToast('Could not refresh');
     } finally {
       setIsRefreshing(false);
     }
@@ -1184,7 +1344,7 @@ function MainApp() {
         action: 'update',
         item: updatedSub,
       });
-      syncService.flushQueue(authUser).catch(() => {});
+      triggerSyncFlush(authUser).catch(() => {});
     }
 
     if (updatedSub.isActive && settings.remindersEnabled !== false && notifPermission.granted) {
@@ -1196,39 +1356,42 @@ function MainApp() {
       );
     }
     await refreshAlarmStats();
-    showToast(`Marked paid · Next billing ${updatedSub.nextBillingDate}`);
+    showToast(`Marked paid · Next ${formatHumanDate(updatedSub.nextBillingDate)}`);
   };
 
   const handleShareWarrantyClaim = async (war: Warranty) => {
     const days = calculateDaysUntil(war.expiryDate);
+    const hasRemoteReceipt = Boolean(
+      war.receiptUrl && (war.receiptUrl.startsWith('http://') || war.receiptUrl.startsWith('https://'))
+    );
     const summaryText = [
-      `SWT Warranty Claim Summary`,
-      `Item: ${war.itemName}`,
-      `Brand: ${war.brand || 'General'}`,
-      `Serial Number: ${war.serialNumber}`,
-      `Purchase Date: ${war.purchaseDate}`,
-      `Coverage Expires: ${war.expiryDate} (${days >= 0 ? `${days} days left` : 'Expired'})`,
-      war.price ? `Asset Value: ${formatDisplayCurrency(war.price, (war as any).currency)}` : null,
+      `Warranty Summary — ${war.itemName}`,
+      war.brand ? `Brand: ${war.brand}` : null,
+      war.serialNumber ? `Serial: ${war.serialNumber}` : null,
+      `Purchased: ${formatHumanDate(war.purchaseDate)}`,
+      `Ends: ${formatHumanDate(war.expiryDate)} (${days >= 0 ? `${days}d left` : 'Expired'})`,
+      war.price ? `Price: ${formatDisplayCurrency(war.price, (war as any).currency)}` : null,
+      hasRemoteReceipt ? `Receipt: ${war.receiptUrl}` : null,
     ]
       .filter(Boolean)
       .join('\n');
 
     try {
-      if (war.receiptUrl && Platform.OS !== 'web') {
-        const info = await FileSystem.getInfoAsync(war.receiptUrl);
+      if (war.receiptUrl && !hasRemoteReceipt && Platform.OS !== 'web') {
+        const info = await FileSystem.getInfoAsync(war.receiptUrl).catch(() => ({ exists: false }));
         if (info.exists && (await Sharing.isAvailableAsync())) {
           await Sharing.shareAsync(war.receiptUrl, {
-            dialogTitle: `Warranty Receipt — ${war.itemName}`,
+            dialogTitle: `Receipt — ${war.itemName}`,
           });
           return;
         }
       }
       await Share.share({
-        title: `Warranty Claim — ${war.itemName}`,
+        title: `Warranty — ${war.itemName}`,
         message: summaryText,
       });
     } catch {
-      showToast('Could not open share sheet');
+      showToast('Could not share right now');
     }
   };
 
@@ -1394,23 +1557,12 @@ function MainApp() {
           }
         }
 
-        // Record activity entry cleanly
-        const updatedNotifs = await notificationService.recordInAppNotificationOnly(
-          result.ocrSucceeded === false ? 'Receipt Attached' : 'Receipt Scanned',
-          result.ocrSucceeded === false
-            ? 'Receipt file saved permanently. Enter the item name, price, and date to finish.'
-            : `Extracted details for ${result.merchant || 'receipt'}. Review and confirm before saving.`,
-          'scanner',
-          authUser?.id
-        );
-        setNotifications(updatedNotifs);
-
         // Advance directly to confirmation / review step
         setAddFlowStep('review');
         showToast(
           result.ocrSucceeded === false
-            ? 'Receipt saved — enter item details manually'
-            : `Receipt analyzed: ${result.merchant || 'Record'}${result.amount ? ` (${formatCurrency(result.amount, settings.currency)})` : ''}`
+            ? 'Receipt saved — enter details below'
+            : `Scanned ${result.merchant || 'receipt'}${result.amount ? ` · ${formatCurrency(result.amount, settings.currency)}` : ''}`
         );
       } else {
         showToast('Scan cancelled');
@@ -1499,7 +1651,7 @@ function MainApp() {
             action: existingSub ? 'update' : 'create',
             item: savedSub,
           });
-          syncService.flushQueue(authUser).catch(() => {});
+          triggerSyncFlush(authUser).catch(() => {});
         }
 
         // Request permission if needed and arm real OS reminder alarms
@@ -1516,25 +1668,15 @@ function MainApp() {
         }
         await refreshAlarmStats();
 
-        // Record activity entry in inbox without triggering redundant alert sound
-        const updatedNotifs = await notificationService.recordInAppNotificationOnly(
-          existingSub ? 'Subscription Updated' : 'Subscription Added',
-          `${savedSub.name} at ${formatCurrency(savedSub.amount, savedSub.currency)}/${savedSub.billingCycle}. Next billing: ${savedSub.nextBillingDate} (${armedForSub} reminder${armedForSub === 1 ? '' : 's'} scheduled).`,
-          'payment',
-          authUser?.id,
-          { itemId: savedSub.id, itemType: 'subscription' }
-        );
-        setNotifications(updatedNotifs);
-
         setEditingItemId(null);
         setActiveModal(null);
         setActiveTab('Subscriptions');
         showToast(
           !perm.granted
-            ? `Saved ${savedSub.name} (enable Notifications to receive alerts)`
+            ? `Saved ${savedSub.name}`
             : armedForSub > 0
-            ? `${existingSub ? 'Updated' : 'Added'} ${savedSub.name} · ${armedForSub} reminder${armedForSub === 1 ? '' : 's'} scheduled`
-            : `${existingSub ? 'Updated' : 'Added'} ${savedSub.name}!`
+            ? `${existingSub ? 'Updated' : 'Added'} ${savedSub.name}`
+            : `${existingSub ? 'Updated' : 'Added'} ${savedSub.name}`
         );
       } else {
         // Warranty
@@ -1562,7 +1704,7 @@ function MainApp() {
               itemName: formName.trim(),
               brand: formBrand.trim() || 'General',
               price: priceVal,
-              serialNumber: formSerial.trim() || existingWar.serialNumber,
+              serialNumber: formSerial.trim(),
               purchaseDate: normalizedPrimaryDate,
               expiryDate: normalizedExpiry,
               reminderTime: normalizedTime,
@@ -1577,7 +1719,7 @@ function MainApp() {
               itemName: formName.trim(),
               brand: formBrand.trim() || 'General',
               price: priceVal,
-              serialNumber: formSerial.trim() || `SN-${Math.floor(100000 + Math.random() * 900000)}`,
+              serialNumber: formSerial.trim(),
               purchaseDate: normalizedPrimaryDate,
               expiryDate: normalizedExpiry,
               reminderTime: normalizedTime,
@@ -1603,15 +1745,14 @@ function MainApp() {
             action: existingWar ? 'update' : 'create',
             item: savedWar,
           });
-          syncService.flushQueue(authUser).catch(() => {});
+          triggerSyncFlush(authUser).catch(() => {});
         }
 
         // Request permission if needed and arm real OS reminder alarms
         const perm = await notificationService.requestPermissions();
         setNotifPermission(perm);
-        let armedForWar = 0;
         if (perm.granted && settings.remindersEnabled !== false) {
-          armedForWar = await notificationService.scheduleWarrantyReminders(
+          await notificationService.scheduleWarrantyReminders(
             savedWar,
             normalizedTime,
             authUser?.id,
@@ -1620,26 +1761,10 @@ function MainApp() {
         }
         await refreshAlarmStats();
 
-        // Record activity entry in inbox without redundant alarm chime
-        const updatedNotifs = await notificationService.recordInAppNotificationOnly(
-          existingWar ? 'Warranty Updated' : 'Warranty Registered',
-          `${savedWar.itemName} coverage through ${savedWar.expiryDate} (${armedForWar} reminder${armedForWar === 1 ? '' : 's'} scheduled).`,
-          'warranty',
-          authUser?.id,
-          { itemId: savedWar.id, itemType: 'warranty' }
-        );
-        setNotifications(updatedNotifs);
-
         setEditingItemId(null);
         setActiveModal(null);
         setActiveTab('Warranties');
-        showToast(
-          !perm.granted
-            ? `Saved ${savedWar.itemName} (enable Notifications to receive alerts)`
-            : armedForWar > 0
-            ? `${existingWar ? 'Updated' : 'Registered'} ${savedWar.itemName} · ${armedForWar} reminder${armedForWar === 1 ? '' : 's'} scheduled`
-            : `${existingWar ? 'Updated' : 'Registered'} ${savedWar.itemName}!`
-        );
+        showToast(`${existingWar ? 'Updated' : 'Saved'} ${savedWar.itemName}`);
       }
     } finally {
       setIsSavingRecord(false);
@@ -1660,7 +1785,7 @@ function MainApp() {
         action: 'update',
         item: toggledSub,
       });
-      syncService.flushQueue(authUser).catch(() => {});
+      triggerSyncFlush(authUser).catch(() => {});
     }
 
     if (!toggledSub.isActive) {
@@ -1693,7 +1818,7 @@ function MainApp() {
           action: 'delete',
           item: subToDelete,
         });
-        syncService.flushQueue(authUser).catch(() => {});
+        triggerSyncFlush(authUser).catch(() => {});
       }
       setSelectedSub(null);
       setActiveModal(null);
@@ -1722,7 +1847,7 @@ function MainApp() {
           action: 'delete',
           item: warToDelete,
         });
-        syncService.flushQueue(authUser).catch(() => {});
+        triggerSyncFlush(authUser).catch(() => {});
       }
       setSelectedWarranty(null);
       setActiveModal(null);
@@ -1826,51 +1951,14 @@ function MainApp() {
   }, [subscriptions, settings.currency]);
 
   // =========================================================================
-  // VIEW: LANDING PAGE (Exact reproduction of We will Remind you.png)
+  // VIEW: LANDING PAGE
   // =========================================================================
   if (!isAuthenticated && authScreen === 'landing') {
     return (
-      <View style={[styles.splashRoot, { backgroundColor: '#FFFFFF' }]}>
-        <StatusBar style="dark" />
-
-        {/* Center / Hero Illustration */}
-        <View style={[styles.landingHeroContainer, { paddingTop: insets.top + 16 }]}>
-          <Image
-            source={require('./assets/landing-hero.png')}
-            style={styles.landingHeroImage}
-            resizeMode="contain"
-          />
-        </View>
-
-        {/* Bottom Actions: LOGIN and SIGN UP pills */}
-        <View style={[styles.landingBottomActions, { paddingBottom: Math.max(insets.bottom + 20, 36) }]}>
-          <TouchableOpacity
-            style={styles.landingBtnWrapper}
-            onPress={() => setAuthScreen('login')}
-            activeOpacity={0.8}
-            hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
-          >
-            <Image
-              source={require('./assets/landing-btn-login.png')}
-              style={styles.landingBtnImage}
-              resizeMode="contain"
-            />
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={styles.landingBtnWrapper}
-            onPress={() => setAuthScreen('signup')}
-            activeOpacity={0.8}
-            hitSlop={{ top: 8, bottom: 8, left: 16, right: 16 }}
-          >
-            <Image
-              source={require('./assets/landing-btn-signup.png')}
-              style={styles.landingBtnImage}
-              resizeMode="contain"
-            />
-          </TouchableOpacity>
-        </View>
-      </View>
+      <LandingScreen
+        onLogin={() => setAuthScreen('login')}
+        onSignup={() => setAuthScreen('signup')}
+      />
     );
   }
 
@@ -1904,7 +1992,7 @@ function MainApp() {
           {/* Brand Header */}
           <View style={styles.neumorphicBrandContainer}>
             <Text style={styles.neumorphicScriptLogo}>SWT</Text>
-            <Text style={styles.neumorphicTagline}>Subscription & Warranty Tracker</Text>
+            <Text style={styles.neumorphicTagline}>Welcome back</Text>
           </View>
 
           {/* Error Banner */}
@@ -1918,7 +2006,7 @@ function MainApp() {
           <View style={styles.neumorphicInputContainer}>
             <TextInput
               style={styles.neumorphicPillInput}
-              placeholder="Phone, email address or username"
+              placeholder="Email or username"
               placeholderTextColor="#8E9AA8"
               value={loginIdentifier}
               onChangeText={(t) => {
@@ -2115,7 +2203,7 @@ function MainApp() {
           {/* Brand Header */}
           <View style={styles.neumorphicBrandContainer}>
             <Text style={styles.neumorphicScriptLogo}>SWT</Text>
-            <Text style={styles.neumorphicTagline}>Create your secure account</Text>
+            <Text style={styles.neumorphicTagline}>Create your account</Text>
           </View>
 
           {/* Error Banner */}
@@ -2252,11 +2340,12 @@ function MainApp() {
   }
 
   // =========================================================================
-  // VIEW: BIOMETRIC / FINGERPRINT APP LOCK SCREEN (Stays signed in for alerts)
+  // VIEW: BIOMETRIC / FINGERPRINT APP LOCK SCREEN
   // =========================================================================
   if (isAuthenticated && isAppLocked) {
     const bioReady = biometricAvailable && settings.biometricsEnabled !== false;
     const isPinLockedOut = lockoutRemainingSec > 0;
+    const pinVisible = showLockPinInput || !bioReady || isPinLockedOut || Boolean(lockError);
     return (
       <KeyboardAvoidingView
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -2279,19 +2368,12 @@ function MainApp() {
             <View style={styles.lockShieldBadge}>
               <Icon name={hasFingerprintHardware ? 'fingerprint' : 'lock'} size={34} color="#00e599" />
             </View>
-            <Text style={[styles.lockTitle, { color: theme.text }]}>SWT Locked</Text>
+            <Text style={[styles.lockTitle, { color: theme.text }]}>
+              {authUser?.firstName ? `Welcome back, ${authUser.firstName}` : 'Unlock SWT'}
+            </Text>
             <Text style={[styles.lockSubtitle, { color: theme.text2 }]}>
-              {authUser?.firstName ? `Welcome back, ${authUser.firstName}` : 'Unlock to view your tracker'}
+              Verify your identity to continue
             </Text>
-            <Text style={[styles.lockMetaText, { color: theme.text3 }]}>
-              Last active {formatLastActiveAgo(lastActiveTimestamp)} · Auto-lock {formatAutoLockLabel(settings.autoLockMinutes)}
-            </Text>
-            <View style={[styles.lockReminderPill, { backgroundColor: 'rgba(0,229,153,0.10)', borderColor: 'rgba(0,229,153,0.28)' }]}>
-              <Icon name="bell" size={13} color="#00e599" />
-              <Text style={styles.lockReminderPillText}>
-                Background reminder alerts remain active
-              </Text>
-            </View>
           </View>
 
           <View style={[styles.lockCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
@@ -2306,7 +2388,7 @@ function MainApp() {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <ActivityIndicator size="small" color={theme.accentText} />
                     <Text style={[styles.primaryBtnText, { color: theme.accentText }]}>
-                      Scanning {biometricLabel}...
+                      Checking {biometricLabel.toLowerCase()}...
                     </Text>
                   </View>
                 ) : (
@@ -2319,62 +2401,75 @@ function MainApp() {
                 )}
               </TouchableOpacity>
             ) : (
-              <View style={[styles.lockInfoBanner, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
-                <Icon name="fingerprint" size={18} color={theme.text3} />
-                <Text style={[styles.lockInfoBannerText, { color: theme.text2 }]}>
-                  {!biometricAvailable
-                    ? 'No fingerprint enrolled on this device. Unlock with your 6-digit PIN below.'
-                    : 'Fingerprint unlock is turned off in Settings. Unlock with your 6-digit PIN.'}
-                </Text>
-              </View>
+              <Text style={[styles.lockInfoBannerText, { color: theme.text2, textAlign: 'center', flex: undefined }]}>
+                Enter your 6-digit PIN to unlock
+              </Text>
             )}
 
-            <View style={styles.lockDividerRow}>
-              <View style={[styles.lockDividerLine, { backgroundColor: theme.line }]} />
-              <Text style={[styles.lockDividerText, { color: theme.text3 }]}>OR ENTER 6-DIGIT PIN</Text>
-              <View style={[styles.lockDividerLine, { backgroundColor: theme.line }]} />
-            </View>
-
-            {lockError ? (
-              <View style={styles.lockErrorBox}>
-                <Text style={styles.lockErrorText}>
-                  {isPinLockedOut
-                    ? `Too many incorrect attempts. Try again in ${lockoutRemainingSec}s.`
-                    : lockError}
+            {bioReady && !pinVisible ? (
+              <TouchableOpacity
+                style={[styles.secondaryBtn, { backgroundColor: theme.surface2, borderColor: theme.line, width: '100%' }]}
+                onPress={() => setShowLockPinInput(true)}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.secondaryBtnText, { color: theme.text }]}>
+                  Use 6-digit PIN instead
                 </Text>
-              </View>
+              </TouchableOpacity>
             ) : null}
 
-            <TextInput
-              style={[styles.formInput, styles.lockPinInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
-              placeholder="••••••"
-              placeholderTextColor={theme.text3}
-              value={lockPin}
-              onChangeText={(t) => {
-                setLockPin(t.replace(/[^0-9]/g, ''));
-                if (lockError && !isPinLockedOut) setLockError('');
-              }}
-              keyboardType="number-pad"
-              maxLength={6}
-              secureTextEntry
-              editable={!isPinLockedOut}
-              onSubmitEditing={handleLockPinUnlock}
-            />
+            {pinVisible && (
+              <>
+                {bioReady && (
+                  <View style={styles.lockDividerRow}>
+                    <View style={[styles.lockDividerLine, { backgroundColor: theme.line }]} />
+                    <Text style={[styles.lockDividerText, { color: theme.text3 }]}>OR ENTER PIN</Text>
+                    <View style={[styles.lockDividerLine, { backgroundColor: theme.line }]} />
+                  </View>
+                )}
 
-            <TouchableOpacity
-              style={[
-                styles.secondaryBtn,
-                { backgroundColor: theme.surface2, borderColor: theme.line, width: '100%' },
-                (isPinLockedOut || lockPin.length !== 6) && { opacity: 0.6 },
-              ]}
-              onPress={handleLockPinUnlock}
-              disabled={isPinLockedOut}
-              activeOpacity={0.8}
-            >
-              <Text style={[styles.secondaryBtnText, { color: theme.text }]}>
-                {isPinLockedOut ? `Locked (${lockoutRemainingSec}s)` : 'Unlock with PIN'}
-              </Text>
-            </TouchableOpacity>
+                {lockError ? (
+                  <View style={styles.lockErrorBox}>
+                    <Text style={styles.lockErrorText}>
+                      {isPinLockedOut
+                        ? `Too many attempts. Try again in ${lockoutRemainingSec}s.`
+                        : lockError}
+                    </Text>
+                  </View>
+                ) : null}
+
+                <TextInput
+                  style={[styles.formInput, styles.lockPinInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
+                  placeholder="••••••"
+                  placeholderTextColor={theme.text3}
+                  value={lockPin}
+                  onChangeText={(t) => {
+                    setLockPin(t.replace(/[^0-9]/g, ''));
+                    if (lockError && !isPinLockedOut) setLockError('');
+                  }}
+                  keyboardType="number-pad"
+                  maxLength={6}
+                  secureTextEntry
+                  editable={!isPinLockedOut}
+                  onSubmitEditing={handleLockPinUnlock}
+                />
+
+                <TouchableOpacity
+                  style={[
+                    styles.secondaryBtn,
+                    { backgroundColor: theme.surface2, borderColor: theme.line, width: '100%' },
+                    (isPinLockedOut || lockPin.length !== 6) && { opacity: 0.6 },
+                  ]}
+                  onPress={handleLockPinUnlock}
+                  disabled={isPinLockedOut}
+                  activeOpacity={0.8}
+                >
+                  <Text style={[styles.secondaryBtnText, { color: theme.text }]}>
+                    {isPinLockedOut ? `Try again in ${lockoutRemainingSec}s` : 'Unlock'}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
           </View>
 
           <TouchableOpacity
@@ -2382,7 +2477,7 @@ function MainApp() {
             onPress={() => {
               Alert.alert(
                 'Sign Out?',
-                'Signing out clears your session and cancels scheduled background reminders on this device.',
+                'Signing out will clear scheduled reminders on this phone.',
                 [
                   { text: 'Cancel', style: 'cancel' },
                   { text: 'Sign Out', style: 'destructive', onPress: handleSignOut },
@@ -2391,7 +2486,7 @@ function MainApp() {
             }}
           >
             <Text style={[styles.lockSignOutText, { color: theme.text3 }]}>
-              Sign out & switch account
+              Switch account
             </Text>
           </TouchableOpacity>
         </ScrollView>
@@ -2496,10 +2591,10 @@ function MainApp() {
                     <Icon name="bell" size={18} color="#ef4444" />
                     <View style={{ flex: 1 }}>
                       <Text style={[styles.permWarningTitle, { color: theme.text }]}>
-                        Notifications are turned off
+                        Notifications are off
                       </Text>
                       <Text style={[styles.permWarningSub, { color: theme.text2 }]}>
-                        SWT cannot alert you when warranties or subscriptions expire until enabled.
+                        Turn them on to get reminded before bills or warranties end.
                       </Text>
                     </View>
                   </View>
@@ -2508,7 +2603,7 @@ function MainApp() {
                     onPress={handleRequestNotificationPermission}
                     activeOpacity={0.8}
                   >
-                    <Text style={styles.permWarningBtnText}>Enable Alerts</Text>
+                    <Text style={styles.permWarningBtnText}>Turn On</Text>
                   </TouchableOpacity>
                 </View>
               )}
@@ -2526,7 +2621,7 @@ function MainApp() {
                   onPress={() => setActiveTab('Insights')}
                   activeOpacity={0.75}
                 >
-                  <Text style={[styles.homeStripLabel, { color: theme.text3 }]}>Due ≤30d</Text>
+                  <Text style={[styles.homeStripLabel, { color: theme.text3 }]}>Due soon</Text>
                   <Text style={[styles.homeStripValue, { color: upcomingNext30Days.length > 0 ? '#00e599' : theme.text }]}>
                     {upcomingNext30Days.length}
                   </Text>
@@ -2551,8 +2646,8 @@ function MainApp() {
                   activeOpacity={0.7}
                 >
                   <Icon name="camera" size={20} color="#00e599" />
-                  <Text style={[styles.quickAddTitle, { color: theme.text }]}>Scan Receipt</Text>
-                  <Text style={[styles.quickAddSub, { color: theme.text2 }]}>Automatic detail extraction</Text>
+                  <Text style={[styles.quickAddTitle, { color: theme.text }]}>Scan receipt</Text>
+                  <Text style={[styles.quickAddSub, { color: theme.text2 }]}>Photo or PDF</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -2561,40 +2656,33 @@ function MainApp() {
                   activeOpacity={0.7}
                 >
                   <Icon name="plus" size={20} color={theme.text} />
-                  <Text style={[styles.quickAddTitle, { color: theme.text }]}>Manual Entry</Text>
-                  <Text style={[styles.quickAddSub, { color: theme.text2 }]}>Direct record insertion</Text>
+                  <Text style={[styles.quickAddTitle, { color: theme.text }]}>Add manually</Text>
+                  <Text style={[styles.quickAddSub, { color: theme.text2 }]}>Type it in</Text>
                 </TouchableOpacity>
               </View>
 
               {/* Active Subscriptions Summary (sorted by soonest/overdue) */}
               <View style={{ marginTop: 22 }}>
                 <View style={styles.sectionHeaderRow}>
-                  <Text style={[styles.sectionTitle, { color: theme.text }]}>Subscriptions by Due Date</Text>
+                  <Text style={[styles.sectionTitle, { color: theme.text }]}>Upcoming bills</Text>
                   <TouchableOpacity onPress={() => setActiveTab('Subscriptions')}>
-                    <Text style={[styles.seeAllText, { color: theme.accentText }]}>See all</Text>
+                    <Text style={[styles.seeAllText, { color: '#00e599' }]}>See all</Text>
                   </TouchableOpacity>
                 </View>
 
                 {urgentSubscriptions.length === 0 ? (
                   <View style={[styles.emptyContainer, { borderColor: theme.line }]}>
                     <Icon name="card" size={28} color={theme.text3} />
-                    <Text style={[styles.emptyTitle, { color: theme.text }]}>No subscriptions added yet</Text>
+                    <Text style={[styles.emptyTitle, { color: theme.text }]}>No subscriptions yet</Text>
                     <Text style={[styles.emptySub, { color: theme.text2 }]}>
-                      Tap the + button to scan your first receipt or enter a bill.
+                      Tap + to scan a receipt or add a recurring bill.
                     </Text>
                   </View>
                 ) : (
                   <View style={{ gap: 10 }}>
                     {urgentSubscriptions.slice(0, 3).map((sub) => {
                       const days = calculateDaysUntil(sub.nextBillingDate);
-                      const dueBadge =
-                        !sub.isActive
-                          ? 'Paused'
-                          : days < 0
-                          ? `Overdue ${Math.abs(days)}d`
-                          : days === 0
-                          ? 'Due today'
-                          : `In ${days}d`;
+                      const dueBadge = !sub.isActive ? 'Paused' : formatRelativeDays(days);
                       const badgeColor =
                         !sub.isActive
                           ? theme.text3
@@ -2623,14 +2711,14 @@ function MainApp() {
                               {sub.name}
                             </Text>
                             <Text style={[styles.subCycle, { color: theme.text2 }]}>
-                              {sub.billingCycle} · {sub.nextBillingDate}
+                              {sub.billingCycle} · {formatHumanDate(sub.nextBillingDate)}
                             </Text>
                           </View>
                           <View style={{ alignItems: 'flex-end', gap: 3 }}>
                             <Text style={[styles.subAmount, { color: theme.text }]}>
                               {displayAmount(sub.amount, sub.currency)}
                             </Text>
-                            <Text style={{ fontSize: 11, fontWeight: '700', color: badgeColor }}>
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: badgeColor }}>
                               {dueBadge}
                             </Text>
                           </View>
@@ -2644,18 +2732,18 @@ function MainApp() {
               {/* Warranties Summary (sorted soonest expiring first) */}
               <View style={{ marginTop: 24 }}>
                 <View style={styles.sectionHeaderRow}>
-                  <Text style={[styles.sectionTitle, { color: theme.text }]}>Expiring Warranties</Text>
+                  <Text style={[styles.sectionTitle, { color: theme.text }]}>Warranties</Text>
                   <TouchableOpacity onPress={() => setActiveTab('Warranties')}>
-                    <Text style={[styles.seeAllText, { color: theme.accentText }]}>See all</Text>
+                    <Text style={[styles.seeAllText, { color: '#00e599' }]}>See all</Text>
                   </TouchableOpacity>
                 </View>
 
                 {urgentWarranties.length === 0 ? (
                   <View style={[styles.emptyContainer, { borderColor: theme.line }]}>
                     <Icon name="shield" size={28} color={theme.text3} />
-                    <Text style={[styles.emptyTitle, { color: theme.text }]}>No warranties registered</Text>
+                    <Text style={[styles.emptyTitle, { color: theme.text }]}>No warranties yet</Text>
                     <Text style={[styles.emptySub, { color: theme.text2 }]}>
-                      Keep purchase receipts and serial numbers organized in one place.
+                      Save receipts and expiry dates in one place.
                     </Text>
                   </View>
                 ) : (
@@ -2680,11 +2768,12 @@ function MainApp() {
                               {war.itemName}
                             </Text>
                             <Text style={[styles.warBrand, { color: theme.text2 }]}>
-                              {war.brand || 'Item'}{war.price ? ` · ${formatDisplayCurrency(war.price, (war as any).currency)}` : ''}
+                              {war.brand && war.brand !== 'General' ? war.brand : 'Warranty'}
+                              {war.price ? ` · ${formatDisplayCurrency(war.price, (war as any).currency)}` : ''}
                             </Text>
                           </View>
                           <Text style={[styles.warDaysText, { color: days < 0 ? '#ef4444' : days <= 30 ? theme.warning : '#00e599' }]}>
-                            {days < 0 ? 'Expired' : days === 0 ? 'Today' : `${days}d left`}
+                            {days < 0 ? 'Expired' : days === 0 ? 'Ends today' : `${days}d left`}
                           </Text>
                         </TouchableOpacity>
                       );
@@ -2700,7 +2789,6 @@ function MainApp() {
             <View>
               <View style={styles.pageHeader}>
                 <Text style={[styles.pageTitle, { color: theme.text }]}>Subscriptions</Text>
-                <Text style={[styles.pageSubtitle, { color: theme.text2 }]}>Manage and compare recurring expenses</Text>
               </View>
 
               {/* Search Bar */}
@@ -2708,7 +2796,7 @@ function MainApp() {
                 <Icon name="search" size={18} color={theme.text3} />
                 <TextInput
                   style={[styles.searchInput, { color: theme.text }]}
-                  placeholder="Search plan or category..."
+                  placeholder="Search subscriptions..."
                   placeholderTextColor={theme.text3}
                   value={subQuery}
                   onChangeText={setSubQuery}
@@ -2744,9 +2832,9 @@ function MainApp() {
               {/* Subscriptions List */}
               {visibleSubscriptions.length === 0 ? (
                 <View style={[styles.emptyContainer, { borderColor: theme.line }]}>
-                  <Text style={[styles.emptyTitle, { color: theme.text }]}>No subscriptions match</Text>
+                  <Text style={[styles.emptyTitle, { color: theme.text }]}>No subscriptions found</Text>
                   <Text style={[styles.emptySub, { color: theme.text2 }]}>
-                    Tap the + button below to add your recurring plans.
+                    Tap + below to add a subscription.
                   </Text>
                 </View>
               ) : (
@@ -2771,12 +2859,12 @@ function MainApp() {
                           {sub.name}
                         </Text>
                         <Text style={[styles.subCycle, { color: theme.text2 }]}>
-                          {sub.category} · {sub.billingCycle} · Next {sub.nextBillingDate}
+                          {sub.category} · {sub.billingCycle} · {formatHumanDate(sub.nextBillingDate)}
                         </Text>
                       </View>
                       <View style={{ alignItems: 'flex-end', gap: 6 }}>
                         <Text style={[styles.subAmount, { color: theme.text }]}>
-                          {displayAmount(sub.amount)}
+                          {displayAmount(sub.amount, sub.currency)}
                         </Text>
                         <View
                           style={[
@@ -2799,20 +2887,13 @@ function MainApp() {
                 </View>
               )}
 
-              {/* Subscriptions Spending & Duration Comparison */}
+              {/* Compact Top vs Lowest Summary */}
               {subComparisons && (
-                <View style={[styles.comparisonCard, { backgroundColor: theme.surface, borderColor: theme.line, marginTop: 22 }]}>
-                  <Text style={[styles.comparisonTitle, { color: theme.text }]}>
-                    Plan Spends & Duration Comparison
-                  </Text>
-                  <Text style={[styles.comparisonSub, { color: theme.text2 }]}>
-                    Clear comparison across your registered subscriptions
-                  </Text>
-
-                  {/* Highest vs Lowest Mini Stats */}
-                  <View style={{ flexDirection: 'row', gap: 10, marginTop: 14 }}>
+                <View style={[styles.comparisonCard, { backgroundColor: theme.surface, borderColor: theme.line, marginTop: 18 }]}>
+                  <Text style={[styles.comparisonTitle, { color: theme.text }]}>Quick compare</Text>
+                  <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
                     <View style={[styles.miniStatBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
-                      <Text style={[styles.miniStatLabel, { color: theme.text3 }]}>Highest Cost Plan</Text>
+                      <Text style={[styles.miniStatLabel, { color: theme.text3 }]}>Highest</Text>
                       <Text style={[styles.miniStatValue, { color: theme.text }]} numberOfLines={1}>
                         {subComparisons.highest.name}
                       </Text>
@@ -2822,7 +2903,7 @@ function MainApp() {
                     </View>
 
                     <View style={[styles.miniStatBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
-                      <Text style={[styles.miniStatLabel, { color: theme.text3 }]}>Lowest Cost Plan</Text>
+                      <Text style={[styles.miniStatLabel, { color: theme.text3 }]}>Lowest</Text>
                       <Text style={[styles.miniStatValue, { color: theme.text }]} numberOfLines={1}>
                         {subComparisons.lowest.name}
                       </Text>
@@ -2831,52 +2912,16 @@ function MainApp() {
                       </Text>
                     </View>
                   </View>
-
-                  {/* Duration Split */}
-                  <View style={[styles.durationSplitRow, { borderColor: theme.line, marginTop: 14 }]}>
-                    <Text style={[styles.durationSplitText, { color: theme.text2 }]}>
-                      Schedules:{' '}
-                      <Text style={{ color: theme.text, fontWeight: '700' }}>{subComparisons.monthlyCount} monthly</Text>
-                      {' · '}
-                      <Text style={{ color: theme.text, fontWeight: '700' }}>{subComparisons.yearlyCount} yearly</Text>
-                      {subComparisons.weeklyCount > 0 ? ` · ${subComparisons.weeklyCount} weekly` : ''}
-                      {subComparisons.quarterlyCount > 0 ? ` · ${subComparisons.quarterlyCount} quarterly` : ''}
-                    </Text>
-                  </View>
-
-                  {/* Relative Share Progress Bars (monthly-normalized so yearly/weekly stay <= 100%) */}
-                  <View style={{ marginTop: 14, gap: 8 }}>
-                    <Text style={[styles.shareHeader, { color: theme.text3 }]}>Share of Monthly Budget</Text>
-                    {subComparisons.sorted.slice(0, 4).map((s) => {
-                      const itemMonthly = toMonthlyCost(
-                        convertCurrency(s.amount, s.currency || settings.currency, settings.currency),
-                        s.billingCycle
-                      );
-                      const pct = computeBudgetSharePct(itemMonthly, monthlyTotal);
-                      return (
-                        <View key={s.id}>
-                          <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 4 }}>
-                            <Text style={[styles.shareName, { color: theme.text }]}>{s.name}</Text>
-                            <Text style={[styles.sharePct, { color: theme.text2 }]}>{pct}%</Text>
-                          </View>
-                          <View style={[styles.shareBarTrack, { backgroundColor: theme.surface2 }]}>
-                            <View style={[styles.shareBarFill, { width: `${pct}%`, backgroundColor: '#00e599' }]} />
-                          </View>
-                        </View>
-                      );
-                    })}
-                  </View>
                 </View>
               )}
             </View>
           )}
 
-          {/* TAB 3: WARRANTIES (Clickable cards showing details, NO prepare claim) */}
+          {/* TAB 3: WARRANTIES */}
           {activeTab === 'Warranties' && (
             <View>
               <View style={styles.pageHeader}>
-                <Text style={[styles.pageTitle, { color: theme.text }]}>Warranties & Records</Text>
-                <Text style={[styles.pageSubtitle, { color: theme.text2 }]}>Tap any item to view details, receipts & serial numbers</Text>
+                <Text style={[styles.pageTitle, { color: theme.text }]}>Warranties</Text>
               </View>
 
               {/* Search Box */}
@@ -2884,7 +2929,7 @@ function MainApp() {
                 <Icon name="search" size={18} color={theme.text3} />
                 <TextInput
                   style={[styles.searchInput, { color: theme.text }]}
-                  placeholder="Search item, brand, serial..."
+                  placeholder="Search item, brand, or serial..."
                   placeholderTextColor={theme.text3}
                   value={warrantyQuery}
                   onChangeText={setWarrantyQuery}
@@ -2920,9 +2965,9 @@ function MainApp() {
               {/* Warranties List */}
               {visibleWarranties.length === 0 ? (
                 <View style={[styles.emptyContainer, { borderColor: theme.line }]}>
-                  <Text style={[styles.emptyTitle, { color: theme.text }]}>No warranty records found</Text>
+                  <Text style={[styles.emptyTitle, { color: theme.text }]}>No warranties found</Text>
                   <Text style={[styles.emptySub, { color: theme.text2 }]}>
-                    Tap the + button to scan receipts and save your serial numbers.
+                    Tap + below to scan a receipt or add an item.
                   </Text>
                 </View>
               ) : (
@@ -2951,24 +2996,27 @@ function MainApp() {
                               {war.itemName}
                             </Text>
                             <Text style={[styles.warBrand, { color: theme.text2 }]}>
-                              {war.brand || 'Item'}{war.price ? ` · ${formatDisplayCurrency(war.price, (war as any).currency)}` : ''}
+                              {war.brand && war.brand !== 'General' ? war.brand : 'Warranty'}
+                              {war.price ? ` · ${formatDisplayCurrency(war.price, (war as any).currency)}` : ''}
                             </Text>
                           </View>
                           <View style={[styles.statusTag, { backgroundColor: isExpired ? 'rgba(239,68,68,0.12)' : isExpiring ? 'rgba(245,158,11,0.12)' : 'rgba(0,229,153,0.12)' }]}>
                             <Text style={[styles.statusTagText, { color: isExpired ? '#ef4444' : isExpiring ? theme.warning : '#00e599' }]}>
-                              {isExpired ? 'Expired' : `${days}d left`}
+                              {isExpired ? 'Expired' : days === 0 ? 'Today' : `${days}d left`}
                             </Text>
                           </View>
                         </View>
 
-                        <View style={[styles.warCardMetaRow, { borderTopColor: theme.line }]}>
-                          <Text style={[styles.warSerialText, { color: theme.text3 }]}>
-                            SN: {war.serialNumber}
-                          </Text>
-                          <Text style={[styles.warDetailsHint, { color: theme.accentText }]}>
-                            View details →
-                          </Text>
-                        </View>
+                        {war.serialNumber ? (
+                          <View style={[styles.warCardMetaRow, { borderTopColor: theme.line }]}>
+                            <Text style={[styles.warSerialText, { color: theme.text3 }]} numberOfLines={1}>
+                              Serial: {war.serialNumber}
+                            </Text>
+                            <Text style={[styles.warDetailsHint, { color: theme.text3 }]}>
+                              Ends {formatHumanDate(war.expiryDate)}
+                            </Text>
+                          </View>
+                        ) : null}
                       </TouchableOpacity>
                     );
                   })}
@@ -2977,86 +3025,82 @@ function MainApp() {
             </View>
           )}
 
-          {/* TAB 4: REAL ACCUMULATED INSIGHTS & COMPARISONS */}
+          {/* TAB 4: INSIGHTS (Clean 2x2 Grid, Consistent Alignment & Plain Copy) */}
           {activeTab === 'Insights' && (
             <View>
               <View style={styles.pageHeader}>
                 <Text style={[styles.pageTitle, { color: theme.text }]}>Insights</Text>
-                <Text style={[styles.pageSubtitle, { color: theme.text2 }]}>Clear analysis of your commitments & assets</Text>
               </View>
 
-              {/* 2-Part Overview Grid */}
-              <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
-                <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-                  <Text style={[styles.metricLabel, { color: theme.text2 }]}>Monthly Spend</Text>
-                  <Text style={[styles.analyticMiniValue, { color: theme.text }]}>
-                    {displayAmount(monthlyTotal)}
-                  </Text>
-                  <Text style={[styles.metricSub, { color: theme.text3 }]}>
-                    {displayAmount(annualTotal)}/yr exact
-                  </Text>
-                </View>
-
-                <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-                  <Text style={[styles.metricLabel, { color: theme.text2 }]}>Protected Value</Text>
-                  <Text style={[styles.analyticMiniValue, { color: '#00e599' }]}>
-                    {displayAmount(totalHardwareValue)}
-                  </Text>
-                  <Text style={[styles.metricSub, { color: theme.text3 }]}>
-                    {activeWarrantiesCount} active warranties
-                  </Text>
-                </View>
-              </View>
-
-              {/* Real Recurring Commitment Summary */}
-              <View style={[styles.analyticsCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
-                <Text style={[styles.sectionTitle, { color: theme.text, marginBottom: 4 }]}>
-                  Recurring Commitment
-                </Text>
-                <Text style={[styles.metricSub, { color: theme.text3, marginBottom: 14 }]}>
-                  Calculated directly from your {subscriptions.filter((s) => s.isActive).length} active plan{subscriptions.filter((s) => s.isActive).length === 1 ? '' : 's'}
-                </Text>
-
-                <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 8 }}>
-                  <View>
-                    <Text style={[styles.metricLabel, { color: theme.text2 }]}>Due Next 30d</Text>
-                    <Text style={[styles.comparisonStatBig, { color: '#00e599' }]}>
-                      {displayAmount(next30DaysDueTotal)}
+              {/* Uniform 2x2 Summary Grid */}
+              <View style={{ gap: 10 }}>
+                <View style={{ flexDirection: 'row', gap: 10 }}>
+                  <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+                    <Text style={[styles.metricLabel, { color: theme.text3 }]}>Monthly</Text>
+                    <Text style={[styles.analyticMiniValue, { color: theme.text }]} numberOfLines={1}>
+                      {displayAmount(monthlyTotal)}
+                    </Text>
+                    <Text style={[styles.metricSub, { color: theme.text2 }]}>
+                      {subscriptions.filter((s) => s.isActive).length} active plan{subscriptions.filter((s) => s.isActive).length === 1 ? '' : 's'}
                     </Text>
                   </View>
 
-                  <View style={{ alignItems: 'center' }}>
-                    <Text style={[styles.metricLabel, { color: theme.text3 }]}>Plans</Text>
-                    <Text style={{ color: theme.text, fontWeight: '700', fontSize: 15 }}>
-                      {subscriptions.filter((s) => s.isActive).length} active · {subscriptions.filter((s) => !s.isActive).length} paused
-                    </Text>
-                  </View>
-
-                  <View style={{ alignItems: 'flex-end' }}>
-                    <Text style={[styles.metricLabel, { color: theme.text2 }]}>Annual Total</Text>
-                    <Text style={[styles.comparisonStatBig, { color: theme.text }]}>
+                  <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+                    <Text style={[styles.metricLabel, { color: theme.text3 }]}>Yearly</Text>
+                    <Text style={[styles.analyticMiniValue, { color: theme.text }]} numberOfLines={1}>
                       {displayAmount(annualTotal)}
                     </Text>
+                    <Text style={[styles.metricSub, { color: theme.text2 }]}>
+                      Estimated total
+                    </Text>
+                  </View>
+                </View>
+
+                <View style={{ flexDirection: 'row', gap: 10 }}>
+                  <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+                    <Text style={[styles.metricLabel, { color: theme.text3 }]}>Due in 30 days</Text>
+                    <Text style={[styles.analyticMiniValue, { color: '#00e599' }]} numberOfLines={1}>
+                      {displayAmount(next30DaysDueTotal)}
+                    </Text>
+                    <Text style={[styles.metricSub, { color: theme.text2 }]}>
+                      {upcomingNext30Days.length} upcoming item{upcomingNext30Days.length === 1 ? '' : 's'}
+                    </Text>
+                  </View>
+
+                  <View style={[styles.analyticMiniCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+                    <Text style={[styles.metricLabel, { color: theme.text3 }]}>Protected</Text>
+                    <Text style={[styles.analyticMiniValue, { color: '#00e599' }]} numberOfLines={1}>
+                      {displayAmount(totalHardwareValue)}
+                    </Text>
+                    <Text style={[styles.metricSub, { color: theme.text2 }]}>
+                      {activeWarrantiesCount} active warrant{activeWarrantiesCount === 1 ? 'y' : 'ies'}
+                    </Text>
                   </View>
                 </View>
               </View>
 
-              {/* Category Spending Distribution */}
+              {/* Category Spending */}
               <View style={[styles.analyticsCard, { backgroundColor: theme.surface, borderColor: theme.line, marginTop: 14 }]}>
                 <Text style={[styles.sectionTitle, { color: theme.text, marginBottom: 14 }]}>
-                  Spending by Category
+                  By category
                 </Text>
                 {categoryStats.length === 0 ? (
-                  <Text style={{ color: theme.text3, fontSize: 13 }}>
-                    No active subscriptions to calculate category breakdown.
+                  <Text style={{ color: theme.text2, fontSize: 13 }}>
+                    Add a subscription to see spending by category.
                   </Text>
                 ) : (
-                  categoryStats.map((cat) => (
-                    <View key={cat.name} style={styles.catProgressRow}>
-                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 5 }}>
+                  categoryStats.map((cat, idx) => (
+                    <View
+                      key={cat.name}
+                      style={[
+                        styles.catProgressRow,
+                        idx === categoryStats.length - 1 && { marginBottom: 0 },
+                      ]}
+                    >
+                      <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
                         <Text style={[styles.catName, { color: theme.text }]}>{cat.name}</Text>
                         <Text style={[styles.catPct, { color: theme.text2 }]}>
-                          {cat.pct}% ({formatDisplayCurrency(cat.amount)}/mo)
+                          {displayAmount(cat.amount)}/mo · {cat.pct}%
                         </Text>
                       </View>
                       <View style={[styles.catProgressBar, { backgroundColor: theme.soft }]}>
@@ -3067,28 +3111,20 @@ function MainApp() {
                 )}
               </View>
 
-              {/* Upcoming Renewals and Expirations (Real Next 30 Days Filter) */}
+              {/* Upcoming */}
               <View style={[styles.analyticsCard, { backgroundColor: theme.surface, borderColor: theme.line, marginTop: 14 }]}>
-                <Text style={[styles.sectionTitle, { color: theme.text, marginBottom: 4 }]}>
-                  Upcoming & Overdue (30 Days)
-                </Text>
-                <Text style={[styles.metricSub, { color: theme.text3, marginBottom: 12 }]}>
-                  Items due within 30 days or elapsed in the past 7 days
+                <Text style={[styles.sectionTitle, { color: theme.text, marginBottom: 10 }]}>
+                  Coming up
                 </Text>
 
                 {upcomingNext30Days.length === 0 ? (
-                  <Text style={{ color: theme.text3, fontSize: 13 }}>
-                    Nothing due or expiring in the next 30 days.
+                  <Text style={{ color: theme.text2, fontSize: 13 }}>
+                    Nothing due in the next 30 days.
                   </Text>
                 ) : (
-                  <View style={{ gap: 8 }}>
-                    {upcomingNext30Days.map((entry) => {
-                      const badgeText =
-                        entry.daysUntil < 0
-                          ? `Overdue ${Math.abs(entry.daysUntil)}d`
-                          : entry.daysUntil === 0
-                          ? 'Today'
-                          : `In ${entry.daysUntil}d`;
+                  <View>
+                    {upcomingNext30Days.map((entry, idx) => {
+                      const badgeText = formatRelativeDays(entry.daysUntil);
                       const badgeColor =
                         entry.daysUntil <= 0
                           ? '#ef4444'
@@ -3098,7 +3134,11 @@ function MainApp() {
                       return (
                         <TouchableOpacity
                           key={entry.id}
-                          style={[styles.upcomingRow, { borderColor: theme.line }]}
+                          style={[
+                            styles.upcomingRow,
+                            { borderColor: theme.line },
+                            idx === upcomingNext30Days.length - 1 && { borderBottomWidth: 0, paddingBottom: 0 },
+                          ]}
                           onPress={() => {
                             if (entry.subscription) {
                               setSelectedSub(entry.subscription);
@@ -3110,18 +3150,18 @@ function MainApp() {
                           }}
                           activeOpacity={0.75}
                         >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, paddingRight: 10 }}>
                             <Icon
                               name={entry.kind === 'subscription' ? 'card' : 'shield'}
-                              size={14}
+                              size={15}
                               color={entry.kind === 'subscription' ? '#00e599' : theme.warning}
                             />
                             <Text style={[styles.upcomingName, { color: theme.text }]} numberOfLines={1}>
                               {entry.title}
                             </Text>
                           </View>
-                          <Text style={[styles.upcomingDate, { color: badgeColor, fontWeight: '700' }]}>
-                            {badgeText} · {entry.date}
+                          <Text style={[styles.upcomingDate, { color: badgeColor, fontWeight: '600' }]}>
+                            {badgeText} · {formatHumanDate(entry.date)}
                           </Text>
                         </TouchableOpacity>
                       );
@@ -3231,21 +3271,21 @@ function MainApp() {
                 <View>
                   <Text style={[styles.sheetTitle, { color: theme.text }]}>
                     {editingItemId
-                      ? `Edit ${addType === 'subscription' ? 'Subscription' : 'Warranty'}`
+                      ? `Edit ${addType === 'subscription' ? 'subscription' : 'warranty'}`
                       : addFlowStep === 'category'
-                      ? 'What would you like to add?'
+                      ? 'Add item'
                       : addFlowStep === 'method'
-                      ? `Add ${addType === 'subscription' ? 'Subscription' : 'Warranty'}`
-                      : `Review & Confirm ${addType === 'subscription' ? 'Subscription' : 'Warranty'}`}
+                      ? `Add ${addType === 'subscription' ? 'subscription' : 'warranty'}`
+                      : 'Check details'}
                   </Text>
                   <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
                     {editingItemId
-                      ? 'Update details and re-arm reminders'
+                      ? 'Update details below'
                       : addFlowStep === 'category'
-                      ? 'Choose record category'
+                      ? 'Choose what to track'
                       : addFlowStep === 'method'
-                      ? 'Choose entry method'
-                      : 'Verify details before saving'}
+                      ? 'Choose how to add it'
+                      : 'Make sure everything looks right'}
                   </Text>
                 </View>
               </View>
@@ -3282,7 +3322,7 @@ function MainApp() {
                     <View style={{ flex: 1 }}>
                       <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Subscription</Text>
                       <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                        Recurring services, software, gym, streaming, internet
+                        Streaming, apps, gym, internet, and recurring bills
                       </Text>
                     </View>
                     <Icon name="chevron" size={18} color={theme.text3} />
@@ -3304,9 +3344,9 @@ function MainApp() {
                       <Icon name="shield" size={24} color="#00e599" />
                     </View>
                     <View style={{ flex: 1 }}>
-                      <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Warranty Record</Text>
+                      <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Warranty</Text>
                       <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                        Electronics, appliances, hardware receipts and serial numbers
+                        Electronics, appliances, and purchase receipts
                       </Text>
                     </View>
                     <Icon name="chevron" size={18} color={theme.text3} />
@@ -3323,7 +3363,7 @@ function MainApp() {
                     </View>
 
                     <Text style={[styles.scanningHudTitle, { color: theme.text }]}>
-                      Scanning Document...
+                      Reading receipt...
                     </Text>
                     <Text style={[styles.scanningHudStatus, { color: '#00e599' }]}>
                       {scanStatus}
@@ -3333,25 +3373,25 @@ function MainApp() {
                     <View style={styles.scanningStepsRow}>
                       <View style={[styles.scanningStepBadge, scanStageIndex >= 1 && styles.scanningStepBadgeActive]}>
                         <Text style={[styles.scanningStepBadgeText, scanStageIndex >= 1 && styles.scanningStepBadgeTextActive]}>
-                          1. Image
+                          1. Photo
                         </Text>
                       </View>
                       <View style={[styles.scanningStepDivider, scanStageIndex >= 3 && styles.scanningStepDividerActive]} />
                       <View style={[styles.scanningStepBadge, scanStageIndex >= 3 && styles.scanningStepBadgeActive]}>
                         <Text style={[styles.scanningStepBadgeText, scanStageIndex >= 3 && styles.scanningStepBadgeTextActive]}>
-                          2. AI OCR
+                          2. Reading
                         </Text>
                       </View>
                       <View style={[styles.scanningStepDivider, scanStageIndex >= 4 && styles.scanningStepDividerActive]} />
                       <View style={[styles.scanningStepBadge, scanStageIndex >= 4 && styles.scanningStepBadgeActive]}>
                         <Text style={[styles.scanningStepBadgeText, scanStageIndex >= 4 && styles.scanningStepBadgeTextActive]}>
-                          3. Extraction
+                          3. Details
                         </Text>
                       </View>
                     </View>
 
                     <Text style={[styles.scanningHudTip, { color: theme.text3 }]}>
-                      Hold receipt flat and ensure clear lighting for optimal text extraction.
+                      Hold the receipt flat in good light.
                     </Text>
                   </View>
                 ) : (
@@ -3365,9 +3405,9 @@ function MainApp() {
                         <Icon name="camera" size={24} color="#00e599" />
                       </View>
                       <View style={{ flex: 1 }}>
-                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Scan with Camera</Text>
+                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Take photo</Text>
                         <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                          Take a photo of receipt for automatic extraction
+                          Snap a paper receipt
                         </Text>
                       </View>
                     </TouchableOpacity>
@@ -3381,9 +3421,9 @@ function MainApp() {
                         <Icon name="file" size={24} color="#00e599" />
                       </View>
                       <View style={{ flex: 1 }}>
-                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Choose Receipt from Photos</Text>
+                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Choose from photos</Text>
                         <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                          Import receipt image from your gallery
+                          Pick an image or screenshot
                         </Text>
                       </View>
                     </TouchableOpacity>
@@ -3397,9 +3437,9 @@ function MainApp() {
                         <Icon name="file" size={24} color="#f87171" />
                       </View>
                       <View style={{ flex: 1 }}>
-                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Upload PDF Invoice / Receipt</Text>
+                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Upload PDF</Text>
                         <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                          Select digital PDF invoice or document from files
+                          Choose a receipt or invoice file
                         </Text>
                       </View>
                     </TouchableOpacity>
@@ -3416,9 +3456,9 @@ function MainApp() {
                         <Icon name="file" size={24} color={theme.text} />
                       </View>
                       <View style={{ flex: 1 }}>
-                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Enter Manually</Text>
+                        <Text style={[styles.flowChoiceTitle, { color: theme.text }]}>Enter manually</Text>
                         <Text style={[styles.flowChoiceSub, { color: theme.text2 }]}>
-                          Type in the item details directly
+                          Type the details yourself
                         </Text>
                       </View>
                     </TouchableOpacity>
@@ -3445,8 +3485,8 @@ function MainApp() {
                       />
                       <Text style={[styles.scanSuccessText, { color: theme.text }]}>
                         {scannedData.ocrSucceeded === false
-                          ? 'Receipt attached, but text could not be auto-read (offline or rate-limited). Enter the details below.'
-                          : 'Details extracted from document. Verify and confirm below.'}
+                          ? 'Receipt attached. Fill in the details below.'
+                          : 'Details filled in. Check everything looks right.'}
                       </Text>
                     </View>
                   )}
@@ -3485,11 +3525,11 @@ function MainApp() {
                   {/* Field: Name */}
                   <View>
                     <Text style={[styles.inputLabel, { color: theme.text2 }]}>
-                      {addType === 'subscription' ? 'Subscription / Service Name' : 'Product / Item Name'}
+                      {addType === 'subscription' ? 'Name' : 'Item name'}
                     </Text>
                     <TextInput
                       style={[styles.formInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
-                      placeholder={addType === 'subscription' ? 'e.g. Netflix, Spotify, Gym' : 'e.g. MacBook Pro, Sony Headphones'}
+                      placeholder={addType === 'subscription' ? 'e.g. Netflix, Spotify, Gym' : 'e.g. MacBook Pro, Headphones'}
                       placeholderTextColor={theme.text3}
                       value={formName}
                       onChangeText={setFormName}
@@ -3499,10 +3539,10 @@ function MainApp() {
                   {/* Field: Brand (For Warranty) */}
                   {addType === 'warranty' && (
                     <View>
-                      <Text style={[styles.inputLabel, { color: theme.text2 }]}>Brand / Manufacturer</Text>
+                      <Text style={[styles.inputLabel, { color: theme.text2 }]}>Brand</Text>
                       <TextInput
                         style={[styles.formInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
-                        placeholder="e.g. Apple, Sony, Samsung, Dell"
+                        placeholder="e.g. Apple, Sony, Samsung"
                         placeholderTextColor={theme.text3}
                         value={formBrand}
                         onChangeText={setFormBrand}
@@ -3512,9 +3552,7 @@ function MainApp() {
 
                   {/* Field: Price / Amount */}
                   <View>
-                    <Text style={[styles.inputLabel, { color: theme.text2 }]}>
-                      {addType === 'subscription' ? 'Cost / Payment Amount' : 'Purchase Price / Worth'}
-                    </Text>
+                    <Text style={[styles.inputLabel, { color: theme.text2 }]}>Price</Text>
                     <TextInput
                       style={[styles.formInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
                       placeholder="0.00"
@@ -3584,7 +3622,7 @@ function MainApp() {
                       </View>
 
                       <DatePickerField
-                        label="Next Billing Date"
+                        label="Next bill date"
                         value={formDate}
                         onChange={setFormDate}
                         theme={theme}
@@ -3606,7 +3644,7 @@ function MainApp() {
                       />
 
                       <View>
-                        <Text style={[styles.inputLabel, { color: theme.text2 }]}>Remind Me Before Due Date</Text>
+                        <Text style={[styles.inputLabel, { color: theme.text2 }]}>Remind me</Text>
                         <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
                           {([
                             { label: 'Same day', days: 0 },
@@ -3645,7 +3683,7 @@ function MainApp() {
                   {addType === 'warranty' && (
                     <>
                       <View>
-                        <Text style={[styles.inputLabel, { color: theme.text2 }]}>Serial Number / Barcode</Text>
+                        <Text style={[styles.inputLabel, { color: theme.text2 }]}>Serial number (optional)</Text>
                         <TextInput
                           style={[styles.formInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
                           placeholder="e.g. SN-89241940"
@@ -3656,7 +3694,7 @@ function MainApp() {
                       </View>
 
                       <DatePickerField
-                        label="Purchase Date"
+                        label="Purchase date"
                         value={formDate}
                         onChange={setFormDate}
                         theme={theme}
@@ -3671,7 +3709,7 @@ function MainApp() {
                       />
 
                       <DatePickerField
-                        label="Warranty Expiry Date"
+                        label="Warranty ends"
                         value={formExpiryDate}
                         onChange={setFormExpiryDate}
                         theme={theme}
@@ -3693,7 +3731,7 @@ function MainApp() {
                   {/* Reminder Alert Time (Shared for Subscriptions & Warranties) */}
                   <View>
                     <Text style={[styles.inputLabel, { color: theme.text2 }]}>
-                      Reminder Alert Time (24h HH:MM)
+                      Reminder time
                     </Text>
                     <TextInput
                       style={[styles.formInput, { backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
@@ -3726,8 +3764,8 @@ function MainApp() {
                       ))}
                     </View>
                     {addType === 'warranty' && (
-                      <Text style={{ fontSize: 11, color: theme.text3, marginTop: 6 }}>
-                        Alerts automatically 30d, 7d, 1d before & on expiry day (or immediately if already elapsed).
+                      <Text style={{ fontSize: 12, color: theme.text3, marginTop: 6 }}>
+                        We&apos;ll remind you 30, 7, and 1 day before it ends.
                       </Text>
                     )}
                   </View>
@@ -3748,8 +3786,8 @@ function MainApp() {
                     ) : (
                       <Text style={[styles.primaryBtnText, { color: theme.accentText }]}>
                         {editingItemId
-                          ? `Save Changes to ${addType === 'subscription' ? 'Subscription' : 'Warranty'}`
-                          : `Confirm & Save to ${addType === 'subscription' ? 'Subscriptions' : 'Warranties'}`}
+                          ? 'Save changes'
+                          : `Save ${addType === 'subscription' ? 'subscription' : 'warranty'}`}
                       </Text>
                     )}
                   </TouchableOpacity>
@@ -3790,8 +3828,10 @@ function MainApp() {
               <>
                 <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
                   <View>
-                    <Text style={[styles.sheetTitle, { color: theme.text }]}>Warranty Record</Text>
-                    <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>{selectedWarranty.itemName}</Text>
+                    <Text style={[styles.sheetTitle, { color: theme.text }]}>{selectedWarranty.itemName}</Text>
+                    <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
+                      {selectedWarranty.brand && selectedWarranty.brand !== 'General' ? selectedWarranty.brand : 'Warranty'}
+                    </Text>
                   </View>
                   <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
                     <Icon name="x" size={20} color={theme.text2} />
@@ -3804,67 +3844,93 @@ function MainApp() {
                     <Icon name="shield" size={24} color="#00e599" />
                     <View style={{ flex: 1, paddingLeft: 10 }}>
                       <Text style={[styles.warDetailStatusTitle, { color: theme.text }]}>
-                        {calculateDaysUntil(selectedWarranty.expiryDate) >= 0 ? 'Active Coverage' : 'Coverage Expired'}
+                        {calculateDaysUntil(selectedWarranty.expiryDate) >= 0 ? 'Covered' : 'Expired'}
                       </Text>
                       <Text style={[styles.warDetailStatusSub, { color: theme.text2 }]}>
                         {calculateDaysUntil(selectedWarranty.expiryDate) >= 0
-                          ? `${calculateDaysUntil(selectedWarranty.expiryDate)} days remaining before expiration`
-                          : 'This warranty has concluded'}
+                          ? `Ends ${formatHumanDate(selectedWarranty.expiryDate)} (${calculateDaysUntil(selectedWarranty.expiryDate)}d left)`
+                          : `Ended ${formatHumanDate(selectedWarranty.expiryDate)}`}
                       </Text>
                     </View>
                   </View>
 
-                  {/* Serial Number & Copy Button */}
-                  <View style={[styles.warDetailRow, { backgroundColor: theme.surface2, borderColor: theme.line, marginTop: 14 }]}>
-                    <View style={{ flex: 1 }}>
-                      <Text style={[styles.warDetailLabel, { color: theme.text3 }]}>Serial Number / Barcode</Text>
-                      <Text style={[styles.warDetailSerial, { color: theme.text }]}>{selectedWarranty.serialNumber}</Text>
+                  {/* Serial Number & Copy Button (only when present) */}
+                  {selectedWarranty.serialNumber ? (
+                    <View style={[styles.warDetailRow, { backgroundColor: theme.surface2, borderColor: theme.line, marginTop: 14 }]}>
+                      <View style={{ flex: 1 }}>
+                        <Text style={[styles.warDetailLabel, { color: theme.text3 }]}>Serial number</Text>
+                        <Text style={[styles.warDetailSerial, { color: theme.text }]}>{selectedWarranty.serialNumber}</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={[styles.copyChipBtn, { backgroundColor: theme.surface }]}
+                        onPress={() => copySerial(selectedWarranty.serialNumber)}
+                      >
+                        <Icon name={copiedSerial === selectedWarranty.serialNumber ? 'check' : 'copy'} size={14} color="#00e599" />
+                        <Text style={[styles.copyChipText, { color: theme.text }]}>
+                          {copiedSerial === selectedWarranty.serialNumber ? 'Copied' : 'Copy'}
+                        </Text>
+                      </TouchableOpacity>
                     </View>
-                    <TouchableOpacity
-                      style={[styles.copyChipBtn, { backgroundColor: theme.surface }]}
-                      onPress={() => copySerial(selectedWarranty.serialNumber)}
-                    >
-                      <Icon name={copiedSerial === selectedWarranty.serialNumber ? 'check' : 'copy'} size={14} color="#00e599" />
-                      <Text style={[styles.copyChipText, { color: theme.text }]}>
-                        {copiedSerial === selectedWarranty.serialNumber ? 'Copied' : 'Copy'}
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                  ) : null}
 
                   {/* Details Grid */}
                   <View style={[styles.warGridBox, { backgroundColor: theme.surface2, borderColor: theme.line, marginTop: 12 }]}>
                     <View style={styles.warGridRow}>
-                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Manufacturer</Text>
+                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Brand</Text>
                       <Text style={[styles.warGridValue, { color: theme.text }]}>{selectedWarranty.brand || 'General'}</Text>
                     </View>
                     <View style={styles.warGridRow}>
-                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Purchase Date</Text>
-                      <Text style={[styles.warGridValue, { color: theme.text }]}>{selectedWarranty.purchaseDate}</Text>
+                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Purchased</Text>
+                      <Text style={[styles.warGridValue, { color: theme.text }]}>{formatHumanDate(selectedWarranty.purchaseDate)}</Text>
                     </View>
                     <View style={styles.warGridRow}>
-                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Coverage Expires</Text>
-                      <Text style={[styles.warGridValue, { color: theme.text }]}>{selectedWarranty.expiryDate}</Text>
+                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Expires</Text>
+                      <Text style={[styles.warGridValue, { color: theme.text }]}>{formatHumanDate(selectedWarranty.expiryDate)}</Text>
                     </View>
                     <View style={styles.warGridRow}>
-                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Asset Value</Text>
+                      <Text style={[styles.warGridLabel, { color: theme.text2 }]}>Price</Text>
                       <Text style={[styles.warGridValue, { color: '#00e599' }]}>
-                        {selectedWarranty.price ? formatDisplayCurrency(selectedWarranty.price, (selectedWarranty as any).currency) : 'Not specified'}
+                        {selectedWarranty.price ? formatDisplayCurrency(selectedWarranty.price, (selectedWarranty as any).currency) : 'Not added'}
                       </Text>
                     </View>
                   </View>
 
-                  {/* Verified Receipt Preview (if scanned or attached) */}
+                  {/* Receipt Preview (handles both Images & PDFs cleanly) */}
                   {selectedWarranty.receiptUrl ? (
                     <View style={[styles.receiptPreviewBox, { backgroundColor: theme.surface2, borderColor: theme.line, marginTop: 12 }]}>
-                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 8 }}>
-                        <Icon name="file" size={16} color="#00e599" />
-                        <Text style={[styles.warGridLabel, { color: theme.text, fontWeight: '700' }]}>Attached Receipt</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                          <Icon name="file" size={16} color="#00e599" />
+                          <Text style={[styles.warGridLabel, { color: theme.text, fontWeight: '700' }]}>Receipt</Text>
+                        </View>
+                        {(selectedWarranty.receiptUrl.startsWith('http://') || selectedWarranty.receiptUrl.startsWith('https://')) && (
+                          <TouchableOpacity onPress={() => Linking.openURL(selectedWarranty.receiptUrl!).catch(() => {})}>
+                            <Text style={{ fontSize: 12, fontWeight: '600', color: '#00e599' }}>Open</Text>
+                          </TouchableOpacity>
+                        )}
                       </View>
-                      <Image
-                        source={{ uri: selectedWarranty.receiptUrl }}
-                        style={{ width: '100%', height: 160, borderRadius: 10 }}
-                        resizeMode="cover"
-                      />
+                      {selectedWarranty.receiptUrl.toLowerCase().split('?')[0].endsWith('.pdf') ? (
+                        <TouchableOpacity
+                          style={{ flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10 }}
+                          onPress={() => handleShareWarrantyClaim(selectedWarranty)}
+                          activeOpacity={0.75}
+                        >
+                          <View style={{ width: 42, height: 42, borderRadius: 10, backgroundColor: 'rgba(239, 68, 68, 0.14)', justifyContent: 'center', alignItems: 'center' }}>
+                            <Icon name="file" size={20} color="#ef4444" />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 14, fontWeight: '600', color: theme.text }}>PDF receipt attached</Text>
+                            <Text style={{ fontSize: 12, color: theme.text2, marginTop: 2 }}>Tap to open or share</Text>
+                          </View>
+                          <Icon name="chevron" size={16} color={theme.text3} />
+                        </TouchableOpacity>
+                      ) : (
+                        <Image
+                          source={{ uri: selectedWarranty.receiptUrl }}
+                          style={{ width: '100%', height: 160, borderRadius: 10 }}
+                          resizeMode="cover"
+                        />
+                      )}
                     </View>
                   ) : null}
 
@@ -3874,69 +3940,46 @@ function MainApp() {
                       <Icon name="bell" size={16} color={itemScheduledDates.length > 0 ? '#00e599' : theme.warning} />
                       <Text style={[styles.reminderNoticeText, { color: theme.text2 }]}>
                         {!notifPermission.granted
-                          ? 'Notifications are disabled. Enable notifications to receive sound & banner alerts.'
+                          ? 'Turn on notifications to receive alerts.'
                           : itemScheduledDates.length > 0
-                          ? `${itemScheduledDates.length} reminder${itemScheduledDates.length > 1 ? 's' : ''} scheduled · Next: ${formatScheduledDateLabel(itemScheduledDates[0])}`
-                          : 'No upcoming reminders scheduled for this warranty.'}
+                          ? `Next reminder: ${formatScheduledDateLabel(itemScheduledDates[0])}`
+                          : 'No upcoming reminders set.'}
                       </Text>
                     </View>
-                    <View style={{ flexDirection: 'row', gap: 8 }}>
-                      <TouchableOpacity
-                        style={[styles.miniActionBtn, { backgroundColor: theme.surface, borderColor: theme.line }]}
-                        onPress={async () => {
-                          const perm = await notificationService.requestPermissions();
-                          setNotifPermission(perm);
-                          if (!perm.granted) {
-                            handleRequestNotificationPermission();
-                            return;
-                          }
-                          const n = await notificationService.scheduleWarrantyReminders(
-                            selectedWarranty,
-                            selectedWarranty.reminderTime || settings.reminderTime || '09:00',
-                            authUser?.id,
-                            { forceResetDismissed: true }
-                          );
-                          await refreshAlarmStats();
-                          showToast(n > 0 ? `${n} reminder${n === 1 ? '' : 's'} updated` : 'Reminders updated');
-                        }}
-                      >
-                        <Text style={[styles.miniActionBtnText, { color: theme.text }]}>Refresh Reminders</Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.miniActionBtn, { backgroundColor: 'rgba(0,229,153,0.14)', borderColor: '#00e599' }]}
-                        onPress={async () => {
-                          const perm = await notificationService.requestPermissions();
-                          setNotifPermission(perm);
-                          if (!perm.granted) {
-                            handleRequestNotificationPermission();
-                            return;
-                          }
-                          await notificationService.scheduleSnoozeReminder({
-                            title: `🛡️ Warranty Reminder: ${selectedWarranty.itemName}`,
-                            body: `Coverage ends ${selectedWarranty.expiryDate}. Tap Snooze or Cancel.`,
-                            delayMinutes: 15,
-                            itemId: selectedWarranty.id,
-                            itemType: 'warranty',
-                            milestoneKey: `war_${selectedWarranty.id}_manual_snooze`,
-                            userId: authUser?.id,
-                          });
-                          await refreshAlarmStats();
-                          showToast('Reminder set for 15 minutes from now');
-                        }}
-                      >
-                        <Text style={[styles.miniActionBtnText, { color: '#00e599' }]}>Remind in 15m</Text>
-                      </TouchableOpacity>
-                    </View>
+                    <TouchableOpacity
+                      style={[styles.miniActionBtn, { backgroundColor: 'rgba(0,229,153,0.14)', borderColor: '#00e599' }]}
+                      onPress={async () => {
+                        const perm = await notificationService.requestPermissions();
+                        setNotifPermission(perm);
+                        if (!perm.granted) {
+                          handleRequestNotificationPermission();
+                          return;
+                        }
+                        await notificationService.scheduleSnoozeReminder({
+                          title: `🛡️ Warranty Reminder: ${selectedWarranty.itemName}`,
+                          body: `Coverage ends ${formatHumanDate(selectedWarranty.expiryDate)}.`,
+                          delayMinutes: 15,
+                          itemId: selectedWarranty.id,
+                          itemType: 'warranty',
+                          milestoneKey: `war_${selectedWarranty.id}_manual_snooze`,
+                          userId: authUser?.id,
+                        });
+                        await refreshAlarmStats();
+                        showToast('Reminder set for 15 minutes');
+                      }}
+                    >
+                      <Text style={[styles.miniActionBtnText, { color: '#00e599' }]}>Remind me in 15m</Text>
+                    </TouchableOpacity>
                   </View>
 
-                  {/* Edit & Share Claim Actions */}
+                  {/* Edit & Share Actions */}
                   <View style={{ flexDirection: 'row', gap: 10, marginTop: 18 }}>
                     <TouchableOpacity
                       style={[styles.secondaryBtn, { flex: 1, backgroundColor: theme.surface2, borderColor: theme.line }]}
                       onPress={() => handleOpenEditWarranty(selectedWarranty)}
                     >
                       <Icon name="file" size={15} color={theme.text} />
-                      <Text style={[styles.secondaryBtnText, { color: theme.text, marginLeft: 6 }]}>Edit record</Text>
+                      <Text style={[styles.secondaryBtnText, { color: theme.text, marginLeft: 6 }]}>Edit</Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
@@ -3944,7 +3987,7 @@ function MainApp() {
                       onPress={() => handleShareWarrantyClaim(selectedWarranty)}
                     >
                       <Icon name="download" size={15} color="#00e599" />
-                      <Text style={[styles.secondaryBtnText, { color: '#00e599', marginLeft: 6 }]}>Share claim</Text>
+                      <Text style={[styles.secondaryBtnText, { color: '#00e599', marginLeft: 6 }]}>Share</Text>
                     </TouchableOpacity>
                   </View>
 
@@ -3953,7 +3996,7 @@ function MainApp() {
                     style={[styles.deleteBtn, { marginTop: 12 }, isDeletingRecord && { opacity: 0.6 }]}
                     disabled={isDeletingRecord}
                     onPress={() => {
-                      Alert.alert('Delete Warranty Record', 'Are you sure you want to remove this record?', [
+                      Alert.alert('Delete warranty', 'Remove this warranty and its receipt?', [
                         { text: 'Cancel', style: 'cancel' },
                         { text: 'Delete', style: 'destructive', onPress: () => handleDeleteWarranty(selectedWarranty.id) },
                       ]);
@@ -3964,7 +4007,7 @@ function MainApp() {
                     ) : (
                       <>
                         <Icon name="trash" size={16} color="#ef4444" />
-                        <Text style={[styles.deleteBtnText, { color: '#ef4444', marginLeft: 8 }]}>Delete record</Text>
+                        <Text style={[styles.deleteBtnText, { color: '#ef4444', marginLeft: 8 }]}>Delete warranty</Text>
                       </>
                     )}
                   </TouchableOpacity>
@@ -4007,7 +4050,7 @@ function MainApp() {
                   <View>
                     <Text style={[styles.sheetTitle, { color: theme.text }]}>{selectedSub.name}</Text>
                     <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                      {selectedSub.category} · Next billing on {selectedSub.nextBillingDate}
+                      {selectedSub.category} · Next bill {formatHumanDate(selectedSub.nextBillingDate)}
                     </Text>
                   </View>
                   <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
@@ -4018,7 +4061,7 @@ function MainApp() {
                 <ScrollView contentContainerStyle={{ padding: 20 }} {...noScrollProps}>
                   <View style={{ flexDirection: 'row', gap: 12, marginTop: 4 }}>
                     <View style={[styles.detailCostBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
-                      <Text style={[styles.detailCostLabel, { color: theme.text2 }]}>Monthly cost</Text>
+                      <Text style={[styles.detailCostLabel, { color: theme.text2 }]}>Monthly</Text>
                       <Text style={[styles.detailCostValue, { color: theme.text }]}>
                         {displayAmount(
                           toMonthlyCost(selectedSub.amount, selectedSub.billingCycle),
@@ -4028,7 +4071,7 @@ function MainApp() {
                     </View>
 
                     <View style={[styles.detailCostBox, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
-                      <Text style={[styles.detailCostLabel, { color: theme.text2 }]}>Yearly cost</Text>
+                      <Text style={[styles.detailCostLabel, { color: theme.text2 }]}>Yearly</Text>
                       <Text style={[styles.detailCostValue, { color: theme.text }]}>
                         {displayAmount(
                           toYearlyCost(selectedSub.amount, selectedSub.billingCycle),
@@ -4044,62 +4087,39 @@ function MainApp() {
                       <Icon name="bell" size={16} color={itemScheduledDates.length > 0 ? '#00e599' : theme.text3} />
                       <Text style={[styles.reminderNoticeText, { color: theme.text2 }]}>
                         {!selectedSub.isActive
-                          ? 'Subscription is paused — reminders muted.'
+                          ? 'Paused — reminders muted.'
                           : !notifPermission.granted
-                          ? 'Notifications are disabled. Enable notifications to receive billing alerts.'
+                          ? 'Turn on notifications to receive billing alerts.'
                           : itemScheduledDates.length > 0
-                          ? `${itemScheduledDates.length} reminder${itemScheduledDates.length > 1 ? 's' : ''} scheduled · Next: ${formatScheduledDateLabel(itemScheduledDates[0])}`
-                          : 'No upcoming reminders scheduled for this subscription.'}
+                          ? `Next reminder: ${formatScheduledDateLabel(itemScheduledDates[0])}`
+                          : 'No upcoming reminders set.'}
                       </Text>
                     </View>
                     {selectedSub.isActive && (
-                      <View style={{ flexDirection: 'row', gap: 8 }}>
-                        <TouchableOpacity
-                          style={[styles.miniActionBtn, { backgroundColor: theme.surface, borderColor: theme.line }]}
-                          onPress={async () => {
-                            const perm = await notificationService.requestPermissions();
-                            setNotifPermission(perm);
-                            if (!perm.granted) {
-                              handleRequestNotificationPermission();
-                              return;
-                            }
-                            const n = await notificationService.scheduleSubscriptionReminders(
-                              selectedSub,
-                              selectedSub.reminderTime || settings.reminderTime || '09:00',
-                              authUser?.id,
-                              { forceResetDismissed: true }
-                            );
-                            await refreshAlarmStats();
-                            showToast(n > 0 ? `${n} reminder${n === 1 ? '' : 's'} updated` : 'Reminders updated');
-                          }}
-                        >
-                          <Text style={[styles.miniActionBtnText, { color: theme.text }]}>Refresh Reminders</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          style={[styles.miniActionBtn, { backgroundColor: 'rgba(0,229,153,0.14)', borderColor: '#00e599' }]}
-                          onPress={async () => {
-                            const perm = await notificationService.requestPermissions();
-                            setNotifPermission(perm);
-                            if (!perm.granted) {
-                              handleRequestNotificationPermission();
-                              return;
-                            }
-                            await notificationService.scheduleSnoozeReminder({
-                              title: `💳 Billing Reminder: ${selectedSub.name}`,
-                              body: `${formatDisplayCurrency(selectedSub.amount, selectedSub.currency)}/${selectedSub.billingCycle} due ${selectedSub.nextBillingDate}.`,
-                              delayMinutes: 15,
-                              itemId: selectedSub.id,
-                              itemType: 'subscription',
-                              milestoneKey: `sub_${selectedSub.id}_manual_snooze`,
-                              userId: authUser?.id,
-                            });
-                            await refreshAlarmStats();
-                            showToast('Reminder set for 15 minutes from now');
-                          }}
-                        >
-                          <Text style={[styles.miniActionBtnText, { color: '#00e599' }]}>Remind in 15m</Text>
-                        </TouchableOpacity>
-                      </View>
+                      <TouchableOpacity
+                        style={[styles.miniActionBtn, { backgroundColor: 'rgba(0,229,153,0.14)', borderColor: '#00e599' }]}
+                        onPress={async () => {
+                          const perm = await notificationService.requestPermissions();
+                          setNotifPermission(perm);
+                          if (!perm.granted) {
+                            handleRequestNotificationPermission();
+                            return;
+                          }
+                          await notificationService.scheduleSnoozeReminder({
+                            title: `💳 Billing Reminder: ${selectedSub.name}`,
+                            body: `${formatDisplayCurrency(selectedSub.amount, selectedSub.currency)}/${selectedSub.billingCycle} due ${formatHumanDate(selectedSub.nextBillingDate)}.`,
+                            delayMinutes: 15,
+                            itemId: selectedSub.id,
+                            itemType: 'subscription',
+                            milestoneKey: `sub_${selectedSub.id}_manual_snooze`,
+                            userId: authUser?.id,
+                          });
+                          await refreshAlarmStats();
+                          showToast('Reminder set for 15 minutes');
+                        }}
+                      >
+                        <Text style={[styles.miniActionBtnText, { color: '#00e599' }]}>Remind me in 15m</Text>
+                      </TouchableOpacity>
                     )}
                   </View>
 
@@ -4110,7 +4130,7 @@ function MainApp() {
                         onPress={() => handleMarkSubscriptionPaid(selectedSub)}
                       >
                         <Text style={[styles.secondaryBtnText, { color: theme.accentText, fontWeight: '700' }]}>
-                          Mark Paid · Advance to Next Cycle
+                          Mark as paid
                         </Text>
                       </TouchableOpacity>
                     )}
@@ -4128,32 +4148,32 @@ function MainApp() {
                     <TouchableOpacity
                       style={[
                         styles.secondaryBtn,
-                        { backgroundColor: selectedSub.isActive ? theme.surface2 : '#00e599', borderColor: theme.line },
+                        { backgroundColor: selectedSub.isActive ? theme.surface2 : theme.accent, borderColor: theme.line },
                       ]}
                       onPress={() => handleTogglePause(selectedSub)}
                     >
-                      <Icon name="pause" size={16} color={selectedSub.isActive ? theme.text : '#000'} />
-                      <Text style={[styles.secondaryBtnText, { color: selectedSub.isActive ? theme.text : '#000', marginLeft: 8 }]}>
-                        {selectedSub.isActive ? 'Pause subscription' : 'Resume subscription'}
+                      <Icon name="pause" size={16} color={selectedSub.isActive ? theme.text : theme.accentText} />
+                      <Text style={[styles.secondaryBtnText, { color: selectedSub.isActive ? theme.text : theme.accentText, marginLeft: 8 }]}>
+                        {selectedSub.isActive ? 'Pause' : 'Resume'}
                       </Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity
-                      style={[styles.secondaryBtn, { backgroundColor: '#ef4444', borderColor: '#ef4444' }, isDeletingRecord && { opacity: 0.6 }]}
+                      style={[styles.deleteBtn, { marginTop: 2 }, isDeletingRecord && { opacity: 0.6 }]}
                       disabled={isDeletingRecord}
                       onPress={() => {
-                        Alert.alert('Remove Plan', 'Are you sure you want to delete this subscription?', [
+                        Alert.alert('Delete subscription', 'Remove this subscription?', [
                           { text: 'Cancel', style: 'cancel' },
                           { text: 'Delete', style: 'destructive', onPress: () => handleDeleteSubscription(selectedSub.id) },
                         ]);
                       }}
                     >
                       {isDeletingRecord ? (
-                        <ActivityIndicator size="small" color="#fff" />
+                        <ActivityIndicator size="small" color="#ef4444" />
                       ) : (
                         <>
-                          <Icon name="trash" size={16} color="#fff" />
-                          <Text style={[styles.secondaryBtnText, { color: '#fff', marginLeft: 8 }]}>Delete subscription</Text>
+                          <Icon name="trash" size={16} color="#ef4444" />
+                          <Text style={[styles.deleteBtnText, { color: '#ef4444', marginLeft: 8 }]}>Delete subscription</Text>
                         </>
                       )}
                     </TouchableOpacity>
@@ -4227,14 +4247,16 @@ function MainApp() {
                 )}
               </View>
 
-              <View style={{ marginBottom: 14 }}>
-                <TouchableOpacity
-                  style={[styles.secondaryBtn, { backgroundColor: theme.surface2, borderColor: theme.line, height: 38 }]}
-                  onPress={handleMarkAllNotificationsRead}
-                >
-                  <Text style={[styles.secondaryBtnText, { color: theme.text }]}>Mark all as read</Text>
-                </TouchableOpacity>
-              </View>
+              {unreadCount > 0 && (
+                <View style={{ marginBottom: 14 }}>
+                  <TouchableOpacity
+                    style={[styles.secondaryBtn, { backgroundColor: theme.surface2, borderColor: theme.line, height: 38 }]}
+                    onPress={handleMarkAllNotificationsRead}
+                  >
+                    <Text style={[styles.secondaryBtnText, { color: theme.text }]}>Mark all as read</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
 
               <View style={{ gap: 10 }}>
                 {notifications.map((notif) => (
@@ -4305,9 +4327,9 @@ function MainApp() {
           >
             <View style={[styles.sheetHeader, { borderBottomColor: theme.line }]}>
               <View>
-                <Text style={[styles.sheetTitle, { color: theme.text }]}>Settings & Account</Text>
+                <Text style={[styles.sheetTitle, { color: theme.text }]}>Settings</Text>
                 <Text style={[styles.sheetSubtitle, { color: theme.text2 }]}>
-                  {authUser?.email || 'Account preferences'}
+                  {authUser?.email || 'Account'}
                 </Text>
               </View>
               <TouchableOpacity onPress={() => setActiveModal(null)} style={{ padding: 6 }}>
@@ -4326,7 +4348,7 @@ function MainApp() {
                         {authUser?.firstName} {authUser?.lastName}
                       </Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
-                        @{authUser?.username} · 6-digit PIN protected
+                        @{authUser?.username} · PIN protected
                       </Text>
                     </View>
                   </View>
@@ -4404,8 +4426,26 @@ function MainApp() {
                           setWarranties(updatedWarranties);
                           setSettings(updated);
 
+                          if (authUser) {
+                            for (const sub of updatedSubs) {
+                              await syncService.enqueue(authUser.id, {
+                                entityType: 'subscription',
+                                action: 'update',
+                                item: sub,
+                              });
+                            }
+                            for (const war of updatedWarranties) {
+                              await syncService.enqueue(authUser.id, {
+                                entityType: 'warranty',
+                                action: 'update',
+                                item: war,
+                              });
+                            }
+                            triggerSyncFlush(authUser).catch(() => {});
+                          }
+
                           const rate = (EXCHANGE_RATES[c] / EXCHANGE_RATES[oldCurrency]).toFixed(2);
-                          showToast(`Converted all amounts to ${c} (1 ${oldCurrency} ≈ ${rate} ${c})`);
+                          showToast(`Converted to ${c} (1 ${oldCurrency} ≈ ${rate} ${c})`);
                         }}
                       >
                         <Text
@@ -4424,7 +4464,7 @@ function MainApp() {
 
               {/* Security & App Lock Settings Group */}
               <Text style={[styles.settingsSectionLabel, { color: theme.text3, marginTop: 18, marginBottom: 8 }]}>
-                SECURITY & APP LOCK
+                SECURITY
               </Text>
               <View style={[styles.settingsGroup, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
                 <TouchableOpacity
@@ -4445,23 +4485,23 @@ function MainApp() {
                     setSettings(updated);
                     showToast(
                       nextBio
-                        ? `${biometricLabel} unlock enabled`
-                        : `${biometricLabel} unlock disabled (6-digit PIN still works)`
+                        ? `${biometricLabel} unlock on`
+                        : `${biometricLabel} unlock off`
                     );
                   }}
                 >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1, paddingRight: 10 }}>
                     <Icon
                       name={hasFingerprintHardware ? 'fingerprint' : 'lock'}
                       size={18}
                       color={biometricAvailable && settings.biometricsEnabled !== false ? '#00e599' : theme.text3}
                     />
-                    <View>
-                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>{biometricLabel} Unlock</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>{biometricLabel} unlock</Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
                         {!biometricAvailable
-                          ? 'No biometric enrolled on this device'
-                          : 'Fast unlock after inactivity without signing out'}
+                          ? 'No fingerprint set up on this phone'
+                          : 'Ask for fingerprint when reopening SWT'}
                       </Text>
                     </View>
                   </View>
@@ -4478,13 +4518,13 @@ function MainApp() {
                       },
                     ]}
                   >
-                    {!biometricAvailable ? 'Unavailable' : settings.biometricsEnabled !== false ? 'Enabled' : 'Off'}
+                    {!biometricAvailable ? 'Unavailable' : settings.biometricsEnabled !== false ? 'On' : 'Off'}
                   </Text>
                 </TouchableOpacity>
 
                 <View style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line, flexDirection: 'column', alignItems: 'stretch', gap: 10 }]}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>Auto-Lock After Inactivity</Text>
+                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>App lock</Text>
                     <Text style={[styles.settingRowDetail, { color: theme.text2 }]}>
                       {formatAutoLockLabel(settings.autoLockMinutes)}
                     </Text>
@@ -4510,8 +4550,8 @@ function MainApp() {
                             await storage.saveLastActiveAt(Date.now());
                             showToast(
                               opt.minutes === 0
-                                ? 'Inactivity auto-lock disabled'
-                                : `Auto-lock set to ${opt.label}`
+                                ? 'App lock turned off'
+                                : `App lock: ${opt.label}`
                             );
                           }}
                         >
@@ -4528,27 +4568,6 @@ function MainApp() {
                     })}
                   </View>
                 </View>
-
-                <TouchableOpacity
-                  style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line }]}
-                  onPress={() => {
-                    setActiveModal(null);
-                    setLastActiveTimestamp(Date.now());
-                    autoPromptedLockRef.current = false;
-                    setIsAppLocked(true);
-                  }}
-                >
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                    <Icon name={hasFingerprintHardware ? 'fingerprint' : 'lock'} size={18} color="#00e599" />
-                    <View>
-                      <Text style={[styles.settingRowTitle, { color: '#00e599' }]}>Lock App Now</Text>
-                      <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
-                        Require {biometricLabel.toLowerCase()} or PIN right away
-                      </Text>
-                    </View>
-                  </View>
-                  <Icon name="chevron" size={16} color="#00e599" />
-                </TouchableOpacity>
               </View>
 
               {/* Reminders & Alerts Settings Group */}
@@ -4565,12 +4584,12 @@ function MainApp() {
                     <View>
                       <Text style={[styles.settingRowTitle, { color: theme.text }]}>Notifications</Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
-                        {scheduledAlarmsCount} reminder{scheduledAlarmsCount === 1 ? '' : 's'} scheduled
+                        {scheduledAlarmsCount} reminder{scheduledAlarmsCount === 1 ? '' : 's'} set
                       </Text>
                     </View>
                   </View>
                   <Text style={[styles.settingRowDetail, { color: notifPermission.granted ? '#00e599' : '#ef4444', fontWeight: '700' }]}>
-                    {notifPermission.granted ? 'Allowed' : 'Enable'}
+                    {notifPermission.granted ? 'On' : 'Enable'}
                   </Text>
                 </TouchableOpacity>
 
@@ -4589,23 +4608,23 @@ function MainApp() {
                     setScheduledAlarmsCount(count);
                     showToast(
                       nextEnabled
-                        ? `Reminders enabled · ${count} scheduled`
+                        ? 'Reminders turned on'
                         : 'Reminders paused'
                     );
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Icon name="clock" size={18} color={theme.text} />
-                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>Background Alerts</Text>
+                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>Reminder alerts</Text>
                   </View>
                   <Text style={[styles.settingRowDetail, { color: settings.remindersEnabled !== false ? '#00e599' : theme.text3, fontWeight: '700' }]}>
-                    {settings.remindersEnabled !== false ? 'Active' : 'Paused'}
+                    {settings.remindersEnabled !== false ? 'On' : 'Paused'}
                   </Text>
                 </TouchableOpacity>
 
                 <View style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line, flexDirection: 'column', alignItems: 'stretch', gap: 10 }]}>
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>Default Alert Time</Text>
+                    <Text style={[styles.settingRowTitle, { color: theme.text }]}>Default alert time</Text>
                     <Text style={[styles.settingRowDetail, { color: theme.text2 }]}>{settings.reminderTime || '09:00'}</Text>
                   </View>
                   <View style={{ flexDirection: 'row', gap: 6, flexWrap: 'wrap' }}>
@@ -4628,7 +4647,7 @@ function MainApp() {
                             authUser?.id
                           );
                           setScheduledAlarmsCount(count);
-                          showToast(`Default reminder time set to ${t}`);
+                          showToast(`Reminder time set to ${t}`);
                         }}
                       >
                         <Text
@@ -4647,7 +4666,7 @@ function MainApp() {
 
               {/* Cloud Sync, Data Backup & Sign Out */}
               <Text style={[styles.settingsSectionLabel, { color: theme.text3, marginTop: 18, marginBottom: 8 }]}>
-                ACCOUNT & BACKUP
+                DATA &amp; ACCOUNT
               </Text>
               <View style={[styles.settingsGroup, { backgroundColor: theme.surface2, borderColor: theme.line }]}>
                 <TouchableOpacity
@@ -4659,23 +4678,24 @@ function MainApp() {
                       const res = await syncService.syncAll(authUser);
                       setSubscriptions(res.subscriptions);
                       setWarranties(res.warranties);
+                      setHasPendingSync(await syncService.hasPendingTasks(authUser.id));
                       if (res.isOnline) {
                         setCloudSyncStatus('synced');
                         showToast('Synced to cloud');
                       } else {
                         setCloudSyncStatus('device');
-                        showToast('Saved on this device');
+                        showToast('Saved on this phone');
                       }
                     } catch {
                       setCloudSyncStatus('device');
-                      showToast('Saved on this device');
+                      showToast('Saved on this phone');
                     }
                   }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Icon name="refresh" size={18} color="#00e599" />
                     <View>
-                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>Cloud Sync</Text>
+                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>Cloud sync</Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
                         Sync subscriptions, warranties, and receipts
                       </Text>
@@ -4692,8 +4712,8 @@ function MainApp() {
                       : cloudSyncStatus === 'synced'
                       ? 'Synced'
                       : cloudSyncStatus === 'device'
-                      ? 'On device'
-                      : 'Sync Now'}
+                      ? 'On phone'
+                      : 'Sync now'}
                   </Text>
                 </TouchableOpacity>
 
@@ -4704,9 +4724,9 @@ function MainApp() {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Icon name="download" size={18} color="#00e599" />
                     <View>
-                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>Export Backup (JSON)</Text>
+                      <Text style={[styles.settingRowTitle, { color: theme.text }]}>Back up data</Text>
                       <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
-                        Save or share all subscriptions and warranties
+                        Save a copy of your items
                       </Text>
                     </View>
                   </View>
@@ -4715,7 +4735,16 @@ function MainApp() {
 
                 <TouchableOpacity
                   style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line }]}
-                  onPress={handleSignOut}
+                  onPress={() => {
+                    Alert.alert(
+                      'Sign out?',
+                      'Signing out clears scheduled reminders on this phone.',
+                      [
+                        { text: 'Cancel', style: 'cancel' },
+                        { text: 'Sign out', style: 'destructive', onPress: handleSignOut },
+                      ]
+                    );
+                  }}
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <Icon name="arrowLeft" size={18} color="#ef4444" />
@@ -4725,7 +4754,7 @@ function MainApp() {
               </View>
 
               <Text style={[styles.privacyFooter, { color: theme.text3 }]}>
-                Your records and receipts are stored privately on this device. Export a JSON backup anytime.
+                Your items and receipts stay private to your account.
               </Text>
             </ScrollView>
           </View>
@@ -4906,40 +4935,6 @@ const styles = StyleSheet.create({
   loadingText: {
     marginTop: 10,
     fontSize: 13,
-  },
-
-  // SPLASH / LANDING SCREEN STYLES (Exact reproduction of We will Remind you.png)
-  splashRoot: {
-    flex: 1,
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    backgroundColor: '#FFFFFF',
-  },
-  landingHeroContainer: {
-    flex: 1,
-    width: '100%',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 20,
-  },
-  landingHeroImage: {
-    width: '100%',
-    height: '100%',
-    maxWidth: 420,
-  },
-  landingBottomActions: {
-    width: '100%',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 16,
-  },
-  landingBtnWrapper: {
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  landingBtnImage: {
-    width: 230,
-    height: 60,
   },
 
   // NEUMORPHIC SCREENS (Exact reproduction of login.jpg and signup1.jpg)
@@ -5478,12 +5473,12 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   analyticMiniValue: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '800',
     marginTop: 6,
   },
   metricSub: {
-    fontSize: 11,
+    fontSize: 12,
     marginTop: 2,
   },
   analyticsCard: {
@@ -5500,11 +5495,11 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   catName: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '600',
   },
   catPct: {
-    fontSize: 12,
+    fontSize: 13,
   },
   catProgressBar: {
     height: 6,
@@ -5523,7 +5518,7 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
   },
   upcomingName: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: '600',
   },
   upcomingDate: {
@@ -6120,25 +6115,6 @@ const styles = StyleSheet.create({
     marginTop: 4,
     fontWeight: '600',
   },
-  lockMetaText: {
-    fontSize: 12,
-    marginTop: 6,
-  },
-  lockReminderPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 999,
-    borderWidth: 1,
-    marginTop: 12,
-  },
-  lockReminderPillText: {
-    color: '#00e599',
-    fontSize: 11,
-    fontWeight: '700',
-  },
   lockCard: {
     width: '100%',
     maxWidth: 380,
@@ -6147,15 +6123,6 @@ const styles = StyleSheet.create({
     padding: 20,
     gap: 12,
     alignItems: 'center',
-  },
-  lockInfoBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 12,
-    width: '100%',
   },
   lockInfoBannerText: {
     fontSize: 12,

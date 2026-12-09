@@ -117,13 +117,12 @@ func (h *SubscriptionHandler) Summary(c *gin.Context) {
 		return
 	}
 
-	subs, err := h.subService.ListSubscriptionsByUser(c.Request.Context(), userID)
+	summary, err := h.subService.GetSummary(c.Request.Context(), userID)
 	if err != nil {
 		response.Internal(c)
 		return
 	}
 
-	summary := h.subService.CalculateSummary(subs)
 	response.JSON(c, http.StatusOK, summary)
 }
 

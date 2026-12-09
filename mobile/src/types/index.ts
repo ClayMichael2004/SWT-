@@ -29,6 +29,7 @@ export interface CreateSubscriptionPayload {
   next_billing_date?: string;
   reminder_days_before?: number;
   reminder_time?: string;
+  client_id?: string;
 }
 
 export interface UpdateSubscriptionPayload {
@@ -81,6 +82,7 @@ export interface CreateWarrantyPayload {
   support_contact?: string;
   support_url?: string;
   notes?: string;
+  client_id?: string;
 }
 
 export interface UpdateWarrantyPayload {

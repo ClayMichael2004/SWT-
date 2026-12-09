@@ -16,7 +16,7 @@ INSERT INTO dispatched_notifications (dedup_key, dispatched_at)
 VALUES ($1, NOW())
 ON CONFLICT (dedup_key) DO UPDATE
 SET dispatched_at = NOW()
-WHERE dispatched_notifications.dispatched_at < NOW() - INTERVAL '24 hours'
+WHERE dispatched_notifications.dispatched_at < NOW() - INTERVAL '30 days'
 RETURNING dedup_key
 `
 
@@ -70,7 +70,7 @@ func (q *Queries) ListUserPushTokens(ctx context.Context, userID pgtype.UUID) ([
 
 const pruneDispatchedNotifications = `-- name: PruneDispatchedNotifications :exec
 DELETE FROM dispatched_notifications
-WHERE dispatched_at < NOW() - INTERVAL '7 days'
+WHERE dispatched_at < NOW() - INTERVAL '35 days'
 `
 
 func (q *Queries) PruneDispatchedNotifications(ctx context.Context) error {

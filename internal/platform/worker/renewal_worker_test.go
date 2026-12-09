@@ -63,6 +63,10 @@ func (m *mockQuerierForWorker) PruneDispatchedNotifications(ctx context.Context)
 	return nil
 }
 
+func (m *mockQuerierForWorker) PruneExpiredRefreshTokens(ctx context.Context) error {
+	return nil
+}
+
 func (m *mockQuerierForWorker) ListUserPushTokens(ctx context.Context, userID pgtype.UUID) ([]string, error) {
 	uid := domain.PgtypeToUUID(userID).String()
 	return m.pushTokens[uid], nil

@@ -22,7 +22,8 @@ export interface PendingSyncTask {
 }
 
 const QUEUE_KEY_PREFIX = '@swt_sync_queue_v1_';
-const MAX_TASK_ATTEMPTS = 5;
+const MAX_TASK_ATTEMPTS = 6;
+const PASSIVE_PULL_COOLDOWN_MS = 30_000;
 
 // Legacy deterministic fallback only used to migrate old accounts seamlessly
 export function getBackendSecret(email: string, pin: string = '123456'): string {
@@ -54,7 +55,7 @@ async function resolveRemoteReceiptUrl(receiptUrl?: string): Promise<string | un
       const { fileName, contentType } = inferMimeTypeFromUri(trimmed);
       return await api.uploadReceiptFile(trimmed, fileName, contentType);
     } catch {
-      // S3 storage may not be configured yet; omit local URI so warranty sync still succeeds
+      // Storage may be unavailable offline; omit local URI so record sync still succeeds
       return undefined;
     }
   }
@@ -64,6 +65,7 @@ async function resolveRemoteReceiptUrl(receiptUrl?: string): Promise<string | un
 class SyncService {
   private isSyncing = false;
   private queueLocks = new Map<string, Promise<void>>();
+  private lastPullByUser = new Map<string, number>();
   private tokenCallbackBound = false;
 
   private bindTokenCallback(user: AuthUser) {
@@ -105,6 +107,11 @@ class SyncService {
     }
   }
 
+  async hasPendingTasks(userId: string): Promise<boolean> {
+    const queue = await this.getQueue(userId);
+    return queue.length > 0;
+  }
+
   async saveQueue(userId: string, queue: PendingSyncTask[]): Promise<void> {
     try {
       if (queue.length === 0) {
@@ -123,6 +130,61 @@ class SyncService {
   ): Promise<void> {
     return this.withQueueLock(userId, async () => {
       const queue = await this.getQueue(userId);
+      const targetId = task.item?.id;
+
+      if (targetId) {
+        if (task.action === 'update') {
+          // If an unsynced create is still queued for this item, merge edits into that create
+          const pendingCreateIdx = queue.findIndex(
+            (q) =>
+              q.entityType === task.entityType &&
+              q.action === 'create' &&
+              q.item?.id === targetId
+          );
+          if (pendingCreateIdx !== -1) {
+            queue[pendingCreateIdx] = {
+              ...queue[pendingCreateIdx],
+              item: { ...queue[pendingCreateIdx].item, ...task.item },
+              timestamp: Date.now(),
+            };
+            await this.saveQueue(userId, queue);
+            return;
+          }
+
+          // Otherwise coalesce consecutive updates for the same item
+          const pendingUpdateIdx = queue.findIndex(
+            (q) =>
+              q.entityType === task.entityType &&
+              q.action === 'update' &&
+              q.item?.id === targetId
+          );
+          if (pendingUpdateIdx !== -1) {
+            queue[pendingUpdateIdx] = {
+              ...queue[pendingUpdateIdx],
+              item: task.item,
+              timestamp: Date.now(),
+            };
+            await this.saveQueue(userId, queue);
+            return;
+          }
+        } else if (task.action === 'delete') {
+          // If never created on the server yet, simply drop the pending create/update tasks
+          const hadPendingCreate = queue.some(
+            (q) =>
+              q.entityType === task.entityType &&
+              q.action === 'create' &&
+              q.item?.id === targetId
+          );
+          if (hadPendingCreate && !task.item?.backendId) {
+            const filtered = queue.filter(
+              (q) => !(q.entityType === task.entityType && q.item?.id === targetId)
+            );
+            await this.saveQueue(userId, filtered);
+            return;
+          }
+        }
+      }
+
       queue.push({
         ...task,
         id: `task_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -138,7 +200,6 @@ class SyncService {
     const isOnline = await api.checkHealth();
     if (!isOnline) return false;
 
-    // Seed stored tokens from SecureStore (api.ts will automatically refresh on 401!)
     const storedAuth = await storage.loadAuth();
     if (storedAuth.tokens?.access_token) {
       api.setAuthToken(storedAuth.tokens.access_token);
@@ -151,7 +212,6 @@ class SyncService {
     const syncSecret =
       user.backendPassword || (await storage.getOrCreateSyncSecret(user.id));
 
-    // 1. Login with high-entropy SecureStore sync secret
     try {
       const loginRes = await api.login(user.email, syncSecret);
       if (loginRes?.tokens?.access_token) {
@@ -159,7 +219,6 @@ class SyncService {
         return true;
       }
     } catch (err) {
-      // 2. If user migrated from legacy PIN-derived backend password, try it & upgrade server password
       if (err instanceof ApiError && err.status === 401 && pin) {
         try {
           const legacySecret = getBackendSecret(user.email, pin);
@@ -175,7 +234,6 @@ class SyncService {
         }
       }
 
-      // 3. Register new backend user with the high-entropy secret and login
       try {
         await api.register(user.email, syncSecret, user.currency || 'USD');
         const loginRes = await api.login(user.email, syncSecret);
@@ -192,21 +250,50 @@ class SyncService {
     return false;
   }
 
-  async flushQueue(user: AuthUser, pin?: string): Promise<boolean> {
-    const hasSession = await this.ensureBackendSession(user, pin);
-    if (!hasSession) return false;
+  private async flushQueueLocked(user: AuthUser): Promise<{ flushedAll: boolean; processedCount: number }> {
+    const queue = await this.getQueue(user.id);
+    if (queue.length === 0) return { flushedAll: true, processedCount: 0 };
 
-    return this.withQueueLock(user.id, async () => {
-      const queue = await this.getQueue(user.id);
-      if (queue.length === 0) return true;
+    const remainingTasks: PendingSyncTask[] = [];
+    const localToBackendId = new Map<string, string>();
+    let processedCount = 0;
 
-      const remainingTasks: PendingSyncTask[] = [];
-
-      for (const task of queue) {
-        try {
-          if (task.entityType === 'subscription') {
-            if (task.action === 'create') {
-              const payload: CreateSubscriptionPayload = {
+    for (const task of queue) {
+      try {
+        if (task.entityType === 'subscription') {
+          if (task.action === 'create') {
+            const payload: CreateSubscriptionPayload = {
+              name: task.item.name,
+              category: task.item.category,
+              amount: task.item.amount,
+              currency: task.item.currency || user.currency || 'USD',
+              billing_cycle: task.item.billingCycle,
+              next_billing_date: task.item.nextBillingDate,
+              reminder_days_before: task.item.reminderDaysBefore,
+              reminder_time: task.item.reminderTime || '09:00',
+              client_id: task.item.id,
+            };
+            const created = await api.createSubscription(payload);
+            if (task.item?.id && created.id) {
+              localToBackendId.set(task.item.id, created.id);
+            }
+            const localSubs = await storage.loadSubscriptions(user.id);
+            const updated = localSubs.map((s) =>
+              s.id === task.item.id ? { ...s, backendId: created.id, synced: true } : s
+            );
+            await storage.saveSubscriptions(updated, user.id);
+            processedCount++;
+          } else if (task.action === 'update') {
+            let backendId =
+              task.item.backendId ||
+              (task.item.id ? localToBackendId.get(task.item.id) : undefined) ||
+              (task.item.id?.includes('-') ? task.item.id : undefined);
+            if (!backendId && task.item?.id) {
+              const localSubs = await storage.loadSubscriptions(user.id);
+              backendId = localSubs.find((s) => s.id === task.item.id)?.backendId;
+            }
+            if (backendId) {
+              const payload: UpdateSubscriptionPayload = {
                 name: task.item.name,
                 category: task.item.category,
                 amount: task.item.amount,
@@ -215,41 +302,73 @@ class SyncService {
                 next_billing_date: task.item.nextBillingDate,
                 reminder_days_before: task.item.reminderDaysBefore,
                 reminder_time: task.item.reminderTime || '09:00',
+                is_active: task.item.isActive,
               };
-              const created = await api.createSubscription(payload);
-              const localSubs = await storage.loadSubscriptions(user.id);
-              const updated = localSubs.map((s) =>
-                s.id === task.item.id ? { ...s, backendId: created.id, synced: true } : s
-              );
-              await storage.saveSubscriptions(updated, user.id);
-            } else if (task.action === 'update') {
-              const backendId =
-                task.item.backendId || (task.item.id?.includes('-') ? task.item.id : null);
-              if (backendId) {
-                const payload: UpdateSubscriptionPayload = {
-                  name: task.item.name,
-                  category: task.item.category,
-                  amount: task.item.amount,
-                  currency: task.item.currency || user.currency || 'USD',
-                  billing_cycle: task.item.billingCycle,
-                  next_billing_date: task.item.nextBillingDate,
-                  reminder_days_before: task.item.reminderDaysBefore,
-                  reminder_time: task.item.reminderTime || '09:00',
-                  is_active: task.item.isActive,
-                };
-                await api.updateSubscription(backendId, payload);
-              }
-            } else if (task.action === 'delete') {
-              const backendId =
-                task.item.backendId || (task.item.id?.includes('-') ? task.item.id : null);
-              if (backendId) {
-                await api.deleteSubscription(backendId);
-              }
+              await api.updateSubscription(backendId, payload);
+              processedCount++;
             }
-          } else if (task.entityType === 'warranty') {
-            if (task.action === 'create') {
+          } else if (task.action === 'delete') {
+            let backendId =
+              task.item.backendId ||
+              (task.item.id ? localToBackendId.get(task.item.id) : undefined) ||
+              (task.item.id?.includes('-') ? task.item.id : undefined);
+            if (!backendId && task.item?.id) {
+              const localSubs = await storage.loadSubscriptions(user.id);
+              backendId = localSubs.find((s) => s.id === task.item.id)?.backendId;
+            }
+            if (backendId) {
+              await api.deleteSubscription(backendId);
+              processedCount++;
+            }
+          }
+        } else if (task.entityType === 'warranty') {
+          if (task.action === 'create') {
+            const remoteReceipt = await resolveRemoteReceiptUrl(task.item.receiptUrl);
+            const payload: CreateWarrantyPayload = {
+              item_name: task.item.itemName,
+              brand: task.item.brand,
+              model: task.item.model,
+              serial_number: task.item.serialNumber,
+              price: task.item.price,
+              purchase_date: task.item.purchaseDate,
+              expiry_date: task.item.expiryDate,
+              reminder_days_before: task.item.reminderDaysBefore,
+              reminder_time: task.item.reminderTime || '09:00',
+              receipt_url: remoteReceipt,
+              support_contact: task.item.supportContact,
+              support_url: task.item.supportUrl,
+              notes: task.item.notes,
+              client_id: task.item.id,
+            };
+            const created = await api.createWarranty(payload);
+            if (task.item?.id && created.id) {
+              localToBackendId.set(task.item.id, created.id);
+            }
+            const localWars = await storage.loadWarranties(user.id);
+            const updated = localWars.map((w) =>
+              w.id === task.item.id
+                ? {
+                    ...w,
+                    backendId: created.id,
+                    synced: true,
+                    receiptUrl: w.receiptUrl || created.receiptUrl,
+                  }
+                : w
+            );
+            await storage.saveWarranties(updated, user.id);
+            processedCount++;
+          } else if (task.action === 'update') {
+            let backendId =
+              task.item.backendId ||
+              (task.item.id ? localToBackendId.get(task.item.id) : undefined) ||
+              (task.item.id?.includes('-') ? task.item.id : undefined);
+            if (!backendId && task.item?.id) {
+              const localWars = await storage.loadWarranties(user.id);
+              backendId = localWars.find((w) => w.id === task.item.id)?.backendId;
+            }
+            if (backendId) {
               const remoteReceipt = await resolveRemoteReceiptUrl(task.item.receiptUrl);
-              const payload: CreateWarrantyPayload = {
+              const payload: UpdateWarrantyPayload = {
                 item_name: task.item.itemName,
                 brand: task.item.brand,
                 model: task.item.model,
@@ -259,68 +378,151 @@ class SyncService {
                 expiry_date: task.item.expiryDate,
                 reminder_days_before: task.item.reminderDaysBefore,
                 reminder_time: task.item.reminderTime || '09:00',
-                receipt_url: remoteReceipt,
+                ...(remoteReceipt !== undefined ? { receipt_url: remoteReceipt } : {}),
                 support_contact: task.item.supportContact,
                 support_url: task.item.supportUrl,
                 notes: task.item.notes,
               };
-              const created = await api.createWarranty(payload);
+              await api.updateWarranty(backendId, payload);
+              processedCount++;
+            }
+          } else if (task.action === 'delete') {
+            let backendId =
+              task.item.backendId ||
+              (task.item.id ? localToBackendId.get(task.item.id) : undefined) ||
+              (task.item.id?.includes('-') ? task.item.id : undefined);
+            if (!backendId && task.item?.id) {
               const localWars = await storage.loadWarranties(user.id);
-              const updated = localWars.map((w) =>
-                w.id === task.item.id
-                  ? {
-                      ...w,
-                      backendId: created.id,
-                      synced: true,
-                      receiptUrl: w.receiptUrl || created.receiptUrl,
-                    }
-                  : w
-              );
-              await storage.saveWarranties(updated, user.id);
-            } else if (task.action === 'update') {
-              const backendId =
-                task.item.backendId || (task.item.id?.includes('-') ? task.item.id : null);
-              if (backendId) {
-                const remoteReceipt = await resolveRemoteReceiptUrl(task.item.receiptUrl);
-                const payload: UpdateWarrantyPayload = {
-                  item_name: task.item.itemName,
-                  brand: task.item.brand,
-                  model: task.item.model,
-                  serial_number: task.item.serialNumber,
-                  price: task.item.price,
-                  purchase_date: task.item.purchaseDate,
-                  expiry_date: task.item.expiryDate,
-                  reminder_days_before: task.item.reminderDaysBefore,
-                  reminder_time: task.item.reminderTime || '09:00',
-                  ...(remoteReceipt !== undefined ? { receipt_url: remoteReceipt } : {}),
-                  support_contact: task.item.supportContact,
-                  support_url: task.item.supportUrl,
-                  notes: task.item.notes,
-                };
-                await api.updateWarranty(backendId, payload);
-              }
-            } else if (task.action === 'delete') {
-              const backendId =
-                task.item.backendId || (task.item.id?.includes('-') ? task.item.id : null);
-              if (backendId) {
-                await api.deleteWarranty(backendId);
-              }
+              backendId = localWars.find((w) => w.id === task.item.id)?.backendId;
+            }
+            if (backendId) {
+              await api.deleteWarranty(backendId);
+              processedCount++;
             }
           }
-        } catch (err) {
-          console.warn(`Sync task failed: ${task.entityType} ${task.action}`, err);
-          const attempts = (task.attempts || 0) + 1;
-          const isPermanentValidationErr =
-            err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 401 && err.status !== 429;
-          if (!isPermanentValidationErr && attempts < MAX_TASK_ATTEMPTS) {
-            remainingTasks.push({ ...task, attempts });
-          }
+        }
+      } catch (err) {
+        console.warn(`Sync task failed: ${task.entityType} ${task.action}`, err);
+        const attempts = (task.attempts || 0) + 1;
+        const isPermanentValidationErr =
+          err instanceof ApiError &&
+          err.status >= 400 &&
+          err.status < 500 &&
+          err.status !== 401 &&
+          err.status !== 429;
+        if (!isPermanentValidationErr && attempts < MAX_TASK_ATTEMPTS) {
+          remainingTasks.push({ ...task, attempts });
         }
       }
+    }
 
-      await this.saveQueue(user.id, remainingTasks);
-      return remainingTasks.length === 0;
-    });
+    await this.saveQueue(user.id, remainingTasks);
+    return { flushedAll: remainingTasks.length === 0, processedCount };
+  }
+
+  async flushQueue(user: AuthUser, pin?: string): Promise<boolean> {
+    const hasSession = await this.ensureBackendSession(user, pin);
+    if (!hasSession) return false;
+
+    const result = await this.withQueueLock(user.id, async () => this.flushQueueLocked(user));
+    return result.flushedAll;
+  }
+
+  async flushAndGetLatest(
+    user: AuthUser,
+    pin?: string
+  ): Promise<{
+    isOnline: boolean;
+    flushedAll: boolean;
+    processedCount: number;
+    remainingCount: number;
+    subscriptions: Subscription[];
+    warranties: Warranty[];
+  }> {
+    const hasSession = await this.ensureBackendSession(user, pin);
+    if (!hasSession) {
+      const [subs, wars, q] = await Promise.all([
+        storage.loadSubscriptions(user.id),
+        storage.loadWarranties(user.id),
+        this.getQueue(user.id),
+      ]);
+      return {
+        isOnline: false,
+        flushedAll: q.length === 0,
+        processedCount: 0,
+        remainingCount: q.length,
+        subscriptions: subs,
+        warranties: wars,
+      };
+    }
+
+    const res = await this.withQueueLock(user.id, async () => this.flushQueueLocked(user));
+    const [subs, wars, q] = await Promise.all([
+      storage.loadSubscriptions(user.id),
+      storage.loadWarranties(user.id),
+      this.getQueue(user.id),
+    ]);
+    return {
+      isOnline: true,
+      flushedAll: res.flushedAll,
+      processedCount: res.processedCount,
+      remainingCount: q.length,
+      subscriptions: subs,
+      warranties: wars,
+    };
+  }
+
+  // Cooldown-aware background sync so foreground transitions stay gentle on Render Free / Neon Free
+  async syncIfNeeded(
+    user: AuthUser,
+    opts?: { forcePull?: boolean; minIntervalMs?: number }
+  ): Promise<{
+    didSync: boolean;
+    isOnline: boolean;
+    flushedCount: number;
+    subscriptions: Subscription[];
+    warranties: Warranty[];
+  }> {
+    const minIntervalMs = opts?.minIntervalMs ?? PASSIVE_PULL_COOLDOWN_MS;
+    const hasPending = await this.hasPendingTasks(user.id);
+    const lastPull = this.lastPullByUser.get(user.id) || 0;
+    const pullDue = Boolean(opts?.forcePull) || Date.now() - lastPull >= minIntervalMs;
+
+    if (!hasPending && !pullDue) {
+      const [subs, wars] = await Promise.all([
+        storage.loadSubscriptions(user.id),
+        storage.loadWarranties(user.id),
+      ]);
+      return {
+        didSync: false,
+        isOnline: true,
+        flushedCount: 0,
+        subscriptions: subs,
+        warranties: wars,
+      };
+    }
+
+    if (hasPending && !pullDue) {
+      const flushed = await this.flushAndGetLatest(user);
+      return {
+        didSync: flushed.processedCount > 0,
+        isOnline: flushed.isOnline,
+        flushedCount: flushed.processedCount,
+        subscriptions: flushed.subscriptions,
+        warranties: flushed.warranties,
+      };
+    }
+
+    const pendingBefore = (await this.getQueue(user.id)).length;
+    const res = await this.syncAll(user);
+    const pendingAfter = (await this.getQueue(user.id)).length;
+    return {
+      didSync: res.isOnline,
+      isOnline: res.isOnline,
+      flushedCount: Math.max(0, pendingBefore - pendingAfter),
+      subscriptions: res.subscriptions,
+      warranties: res.warranties,
+    };
   }
 
   async syncAll(
@@ -332,55 +534,59 @@ class SyncService {
     isOnline: boolean;
   }> {
     if (this.isSyncing) {
-      const localSubs = await storage.loadSubscriptions(user.id);
-      const localWars = await storage.loadWarranties(user.id);
+      const [localSubs, localWars] = await Promise.all([
+        storage.loadSubscriptions(user.id),
+        storage.loadWarranties(user.id),
+      ]);
       return { subscriptions: localSubs, warranties: localWars, isOnline: false };
     }
 
     this.isSyncing = true;
     try {
-      const isOnline = await api.checkHealth();
+      const hasSession = await this.ensureBackendSession(user, pin);
       let localSubs = await storage.loadSubscriptions(user.id);
       let localWars = await storage.loadWarranties(user.id);
 
-      if (!isOnline) {
-        return { subscriptions: localSubs, warranties: localWars, isOnline: false };
-      }
-
-      const hasSession = await this.ensureBackendSession(user, pin);
       if (!hasSession) {
         return { subscriptions: localSubs, warranties: localWars, isOnline: false };
       }
 
-      await this.flushQueue(user, pin);
+      // Single serialized flush inside already-verified session
+      await this.withQueueLock(user.id, async () => this.flushQueueLocked(user));
 
       localSubs = await storage.loadSubscriptions(user.id);
       localWars = await storage.loadWarranties(user.id);
 
-      const remoteSubs = await api.listSubscriptions();
-      const remoteWars = await api.listWarranties();
+      const [remoteSubs, remoteWars] = await Promise.all([
+        api.listSubscriptions(),
+        api.listWarranties(),
+      ]);
 
-      const syncedSubsMap = new Map<string, Subscription>();
+      // O(N + M) subscription reconciliation via Map indexes
+      const syncedSubsById = new Map<string, Subscription>();
+      const syncedSubsBySignature = new Map<string, Subscription>();
       for (const rSub of remoteSubs) {
-        syncedSubsMap.set(rSub.id, rSub);
+        syncedSubsById.set(rSub.id, rSub);
+        const sig = `${rSub.name.trim().toLowerCase()}::${rSub.billingCycle}`;
+        if (!syncedSubsBySignature.has(sig)) {
+          syncedSubsBySignature.set(sig, rSub);
+        }
       }
 
       const updatedLocalSubs: Subscription[] = [];
       for (const lSub of localSubs) {
-        const matchingRemote = remoteSubs.find(
-          (r) =>
-            (lSub.backendId && r.id === lSub.backendId) ||
-            (r.name.trim().toLowerCase() === lSub.name.trim().toLowerCase() &&
-              r.billingCycle === lSub.billingCycle)
-        );
+        const sig = `${lSub.name.trim().toLowerCase()}::${lSub.billingCycle}`;
+        const matchingRemote =
+          (lSub.backendId ? syncedSubsById.get(lSub.backendId) : undefined) ||
+          syncedSubsBySignature.get(sig);
 
-        if (matchingRemote) {
+        if (matchingRemote && syncedSubsById.has(matchingRemote.id)) {
           updatedLocalSubs.push({
             ...lSub,
             backendId: matchingRemote.id,
             synced: true,
           });
-          syncedSubsMap.delete(matchingRemote.id);
+          syncedSubsById.delete(matchingRemote.id);
         } else if (!lSub.synced) {
           try {
             const created = await api.createSubscription({
@@ -392,6 +598,7 @@ class SyncService {
               next_billing_date: lSub.nextBillingDate,
               reminder_days_before: lSub.reminderDaysBefore,
               reminder_time: lSub.reminderTime || '09:00',
+              client_id: lSub.id,
             });
             updatedLocalSubs.push({
               ...lSub,
@@ -406,7 +613,7 @@ class SyncService {
         }
       }
 
-      for (const [, remainingRemote] of syncedSubsMap) {
+      for (const [, remainingRemote] of syncedSubsById) {
         updatedLocalSubs.push({
           ...remainingRemote,
           userId: user.id,
@@ -414,27 +621,36 @@ class SyncService {
         });
       }
 
-      const syncedWarsMap = new Map<string, Warranty>();
+      // O(N + M) warranty reconciliation via Map indexes
+      const syncedWarsById = new Map<string, Warranty>();
+      const syncedWarsBySerial = new Map<string, Warranty>();
+      const syncedWarsByName = new Map<string, Warranty>();
       for (const rWar of remoteWars) {
-        syncedWarsMap.set(rWar.id, rWar);
+        syncedWarsById.set(rWar.id, rWar);
+        if (rWar.serialNumber) {
+          syncedWarsBySerial.set(rWar.serialNumber.trim(), rWar);
+        }
+        const nameKey = rWar.itemName.trim().toLowerCase();
+        if (!syncedWarsByName.has(nameKey)) {
+          syncedWarsByName.set(nameKey, rWar);
+        }
       }
 
       const updatedLocalWars: Warranty[] = [];
       for (const lWar of localWars) {
-        const matchingRemote = remoteWars.find(
-          (r) =>
-            (lWar.backendId && r.id === lWar.backendId) ||
-            (lWar.serialNumber && r.serialNumber && lWar.serialNumber === r.serialNumber) ||
-            r.itemName.trim().toLowerCase() === lWar.itemName.trim().toLowerCase()
-        );
+        const matchingRemote =
+          (lWar.backendId ? syncedWarsById.get(lWar.backendId) : undefined) ||
+          (lWar.serialNumber ? syncedWarsBySerial.get(lWar.serialNumber.trim()) : undefined) ||
+          syncedWarsByName.get(lWar.itemName.trim().toLowerCase());
 
-        if (matchingRemote) {
+        if (matchingRemote && syncedWarsById.has(matchingRemote.id)) {
           updatedLocalWars.push({
             ...lWar,
             backendId: matchingRemote.id,
             synced: true,
+            receiptUrl: lWar.receiptUrl || matchingRemote.receiptUrl,
           });
-          syncedWarsMap.delete(matchingRemote.id);
+          syncedWarsById.delete(matchingRemote.id);
         } else if (!lWar.synced) {
           try {
             const remoteReceipt = await resolveRemoteReceiptUrl(lWar.receiptUrl);
@@ -452,11 +668,13 @@ class SyncService {
               support_contact: lWar.supportContact,
               support_url: lWar.supportUrl,
               notes: lWar.notes,
+              client_id: lWar.id,
             });
             updatedLocalWars.push({
               ...lWar,
               backendId: created.id,
               synced: true,
+              receiptUrl: lWar.receiptUrl || created.receiptUrl,
             });
           } catch {
             updatedLocalWars.push(lWar);
@@ -466,7 +684,7 @@ class SyncService {
         }
       }
 
-      for (const [, remainingRemote] of syncedWarsMap) {
+      for (const [, remainingRemote] of syncedWarsById) {
         updatedLocalWars.push({
           ...remainingRemote,
           userId: user.id,
@@ -476,6 +694,7 @@ class SyncService {
 
       await storage.saveSubscriptions(updatedLocalSubs, user.id);
       await storage.saveWarranties(updatedLocalWars, user.id);
+      this.lastPullByUser.set(user.id, Date.now());
 
       return {
         subscriptions: updatedLocalSubs,
@@ -484,8 +703,10 @@ class SyncService {
       };
     } catch (e) {
       console.warn('SyncAll background notice:', e);
-      const localSubs = await storage.loadSubscriptions(user.id);
-      const localWars = await storage.loadWarranties(user.id);
+      const [localSubs, localWars] = await Promise.all([
+        storage.loadSubscriptions(user.id),
+        storage.loadWarranties(user.id),
+      ]);
       return { subscriptions: localSubs, warranties: localWars, isOnline: false };
     } finally {
       this.isSyncing = false;

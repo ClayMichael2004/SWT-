@@ -46,4 +46,8 @@ func TestRateLimiter(t *testing.T) {
 	if w4.Header().Get("Retry-After") == "" {
 		t.Errorf("expected Retry-After header on rate limited response")
 	}
+
+	// Verify idempotent Stop() does not panic
+	rl.Stop()
+	rl.Stop()
 }

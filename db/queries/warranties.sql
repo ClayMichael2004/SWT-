@@ -13,10 +13,13 @@ INSERT INTO warranties (
     receipt_url,
     support_contact,
     support_url,
-    notes
+    notes,
+    client_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, sqlc.narg('client_id')
 )
+ON CONFLICT (user_id, client_id) WHERE client_id IS NOT NULL DO UPDATE
+SET updated_at = warranties.updated_at
 RETURNING *;
 
 -- name: GetWarrantyByID :one
@@ -34,7 +37,7 @@ ORDER BY expiry_date ASC;
 SELECT *
 FROM warranties
 WHERE user_id = $1
-ORDER BY expiry_date ASC
+ORDER BY expiry_date ASC, id ASC
 LIMIT $2 OFFSET $3;
 
 -- name: UpdateWarranty :one
@@ -60,6 +63,11 @@ RETURNING *;
 -- name: DeleteWarranty :execrows
 DELETE FROM warranties
 WHERE id = $1 AND user_id = $2;
+
+-- name: DeleteWarrantyReturning :one
+DELETE FROM warranties
+WHERE id = $1 AND user_id = $2
+RETURNING receipt_url;
 
 -- name: GetExpiringWarranties :many
 SELECT *

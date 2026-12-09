@@ -75,20 +75,49 @@ try {
   assert.deepEqual(scannerDateParser.parseReceiptDates('Apple Store Cupertino, CA 95014\n04/07/2026 $19.99'), ['2026-04-07']);
   assert.deepEqual(scannerDateParser.parseReceiptDates('04/07/2026 KES 1999.00'), ['2026-07-04']);
 
-  // 3. sessionLock.ts: Inactivity timeout rules (including >10 days -> locked!)
+  // 3. sessionLock.ts: Cold start locks immediately; warm resume obeys recent-tabs grace window
   const now = Date.UTC(2026, 11, 8, 12, 0, 0);
-  const tenDaysAgo = now - 10 * 24 * 60 * 60 * 1000;
-  const twoDaysAgo = now - 2 * 24 * 60 * 60 * 1000;
+  const twoMinsAgo = now - 2 * 60 * 1000;
+  const fiveMinsAgo = now - 5 * 60 * 1000;
+  const twentyMinsAgo = now - 20 * 60 * 1000;
+  const twoHoursAgo = now - 2 * 60 * 60 * 1000;
+
+  // Cold start always locks for 15m and "When reopened" (-1), even if recently active
   assert.equal(
-    sessionLock.shouldLockForInactivity({ lastActiveAt: tenDaysAgo, autoLockMinutes: 10080, now, isColdStart: true }),
+    sessionLock.shouldLockForInactivity({ lastActiveAt: twoMinsAgo, autoLockMinutes: 15, now, isColdStart: true }),
     true
   );
   assert.equal(
-    sessionLock.shouldLockForInactivity({ lastActiveAt: twoDaysAgo, autoLockMinutes: 10080, now, isColdStart: true }),
+    sessionLock.shouldLockForInactivity({ lastActiveAt: twoMinsAgo, autoLockMinutes: -1, now, isColdStart: true }),
+    true
+  );
+  // Warm resume from recent tabs stays unlocked for "When reopened" (-1)
+  assert.equal(
+    sessionLock.shouldLockForInactivity({ lastActiveAt: twoHoursAgo, autoLockMinutes: -1, now, isColdStart: false }),
+    false
+  );
+  // Warm resume with 15m grace: unlocked at 5m, locked at 20m
+  assert.equal(
+    sessionLock.shouldLockForInactivity({ lastActiveAt: fiveMinsAgo, autoLockMinutes: 15, now, isColdStart: false }),
     false
   );
   assert.equal(
-    sessionLock.shouldLockForInactivity({ lastActiveAt: tenDaysAgo, autoLockMinutes: 0, now, isColdStart: true }),
+    sessionLock.shouldLockForInactivity({ lastActiveAt: twentyMinsAgo, autoLockMinutes: 15, now, isColdStart: false }),
+    true
+  );
+  // "Off" (0) and suppressAutoLock always stay unlocked even on cold start
+  assert.equal(
+    sessionLock.shouldLockForInactivity({ lastActiveAt: twoHoursAgo, autoLockMinutes: 0, now, isColdStart: true }),
+    false
+  );
+  assert.equal(
+    sessionLock.shouldLockForInactivity({
+      lastActiveAt: twoHoursAgo,
+      autoLockMinutes: 15,
+      now,
+      isColdStart: true,
+      suppressAutoLock: true,
+    }),
     false
   );
 

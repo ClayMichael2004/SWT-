@@ -13,7 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const maxTrackedClients = 50000
+const maxTrackedClients = 10000
 
 type clientBucket struct {
 	tokens     float64
@@ -27,6 +27,7 @@ type RateLimiter struct {
 	clients      map[string]*clientBucket
 	cleanupTimer *time.Ticker
 	stopChan     chan struct{}
+	stopOnce     sync.Once
 }
 
 // NewRateLimiter creates a token bucket rate limiter
@@ -65,7 +66,9 @@ func (rl *RateLimiter) cleanupRoutine() {
 }
 
 func (rl *RateLimiter) Stop() {
-	close(rl.stopChan)
+	rl.stopOnce.Do(func() {
+		close(rl.stopChan)
+	})
 }
 
 func (rl *RateLimiter) Allow(key string) (bool, float64) {
@@ -75,7 +78,7 @@ func (rl *RateLimiter) Allow(key string) (bool, float64) {
 	now := time.Now()
 	bucket, exists := rl.clients[key]
 	if !exists {
-		// Cap maximum in-memory client buckets to prevent memory exhaustion DoS (CWE-400)
+		// Strictly bound maximum in-memory client buckets for 512 MB containers (CWE-400)
 		if len(rl.clients) >= maxTrackedClients {
 			for k, b := range rl.clients {
 				if now.Sub(b.lastRefill) > 5*time.Minute {
@@ -83,6 +86,22 @@ func (rl *RateLimiter) Allow(key string) (bool, float64) {
 				}
 				if len(rl.clients) < maxTrackedClients {
 					break
+				}
+			}
+			// If still at capacity under distributed flood, evict the oldest seen entry
+			if len(rl.clients) >= maxTrackedClients {
+				var oldestKey string
+				var oldestTime time.Time
+				first := true
+				for k, b := range rl.clients {
+					if first || b.lastRefill.Before(oldestTime) {
+						oldestKey = k
+						oldestTime = b.lastRefill
+						first = false
+					}
+				}
+				if oldestKey != "" {
+					delete(rl.clients, oldestKey)
 				}
 			}
 		}

@@ -22,12 +22,21 @@ var (
 )
 
 const (
-	tokenIssuer    = "swt-api"
+	tokenIssuer   = "swt-api"
 	minPasswordLen = 8
 	maxPasswordLen = 128
+
+	// OWASP low-memory Argon2id defaults (safe for 512 MB Render Free containers)
+	argon2Memory  uint32 = 19 * 1024
+	argon2Time    uint32 = 2
+	argon2Threads uint8  = 1
+
 	// DummyArgon2idHash is a valid precomputed Argon2id hash used for constant-time dummy verification
-	DummyArgon2idHash = "$argon2id$v=19$m=65536,t=1,p=4$dGVzdHNhbHRmb3JkdW1teTE$dGVzdGhhc2hmb3JkdW1teXRpbWluZ3Byb3RlY3Q"
+	DummyArgon2idHash = "$argon2id$v=19$m=19456,t=2,p=1$dGVzdHNhbHRmb3JkdW1teTE$dGVzdGhhc2hmb3JkdW1teXRpbWluZ3Byb3RlY3Q"
 )
+
+// Limit concurrent Argon2id derivations so burst traffic cannot OOMKill a 512 MB container.
+var argon2Sem = make(chan struct{}, 2)
 
 type TokenClaims struct {
 	UserID uuid.UUID `json:"user_id"`
@@ -119,11 +128,14 @@ func (s *SecurityManager) HashPassword(password string) (string, error) {
 		return "", err
 	}
 
-	hash := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
+	argon2Sem <- struct{}{}
+	hash := argon2.IDKey([]byte(password), salt, argon2Time, argon2Memory, argon2Threads, 32)
+	<-argon2Sem
+
 	b64Salt := base64.RawStdEncoding.EncodeToString(salt)
 	b64Hash := base64.RawStdEncoding.EncodeToString(hash)
 
-	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, 64*1024, 1, 4, b64Salt, b64Hash), nil
+	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, argon2Memory, argon2Time, argon2Threads, b64Salt, b64Hash), nil
 }
 
 // VerifyPassword validates raw password input against stored Argon2id string with constant-time comparison
@@ -140,17 +152,30 @@ func (s *SecurityManager) VerifyPassword(password, encodedHash string) error {
 		return ErrHashMismatch
 	}
 
+	var memory uint32
+	var iterations uint32
+	var threads uint8
+	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &iterations, &threads); err != nil {
+		return ErrHashMismatch
+	}
+	if memory == 0 || memory > 128*1024 || iterations == 0 || iterations > 10 || threads == 0 || threads > 8 {
+		return ErrHashMismatch
+	}
+
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
 	if err != nil {
-		return err
+		return ErrHashMismatch
 	}
 
 	decodedHash, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
-		return err
+	if err != nil || len(decodedHash) == 0 {
+		return ErrHashMismatch
 	}
 
-	comparisonHash := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(decodedHash)))
+	argon2Sem <- struct{}{}
+	comparisonHash := argon2.IDKey([]byte(password), salt, iterations, memory, threads, uint32(len(decodedHash)))
+	<-argon2Sem
+
 	if subtle.ConstantTimeCompare(decodedHash, comparisonHash) == 1 {
 		return nil
 	}

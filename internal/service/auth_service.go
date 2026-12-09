@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -26,6 +27,7 @@ var (
 
 type AuthService struct {
 	repo       postgres.Querier
+	txRunner   TxRunner
 	secManager *security.SecurityManager
 }
 
@@ -34,6 +36,18 @@ func NewAuthService(repo postgres.Querier, secManager *security.SecurityManager)
 		repo:       repo,
 		secManager: secManager,
 	}
+}
+
+func (s *AuthService) WithTxRunner(txRunner TxRunner) *AuthService {
+	s.txRunner = txRunner
+	return s
+}
+
+func (s *AuthService) runInTx(ctx context.Context, fn func(q postgres.Querier) error) error {
+	if s.txRunner != nil {
+		return s.txRunner.RunInTx(ctx, fn)
+	}
+	return fn(s.repo)
 }
 
 type AuthTokens struct {
@@ -90,7 +104,11 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		Currency:     currency,
 	})
 	if err != nil {
-		if strings.Contains(err.Error(), "duplicate key") || strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "unique") {
+		var pgErr *pgconn.PgError
+		if (errors.As(err, &pgErr) && pgErr.Code == "23505") ||
+			strings.Contains(err.Error(), "duplicate key") ||
+			strings.Contains(err.Error(), "23505") ||
+			strings.Contains(err.Error(), "unique") {
 			return nil, ErrUserAlreadyExists
 		}
 		return nil, err
@@ -144,19 +162,30 @@ func (s *AuthService) RefreshToken(ctx context.Context, rawRefreshToken string) 
 
 	tokenHash := hashToken(rawRefreshToken)
 
-	// Atomic rotation: atomically revoke if active and not expired
-	revokedToken, err := s.repo.RevokeRefreshTokenIfValid(ctx, tokenHash)
-	if err == nil {
-		// Successful atomic rotation -> issue new token pair
-		return s.issueTokenPair(ctx, uuid.UUID(revokedToken.UserID.Bytes))
+	var newTokens *AuthTokens
+	txErr := s.runInTx(ctx, func(q postgres.Querier) error {
+		revokedToken, err := q.RevokeRefreshTokenIfValid(ctx, tokenHash)
+		if err != nil {
+			return err
+		}
+		tokens, err := s.issueTokenPairWithRepo(ctx, q, uuid.UUID(revokedToken.UserID.Bytes))
+		if err != nil {
+			return err
+		}
+		newTokens = tokens
+		return nil
+	})
+	if txErr == nil && newTokens != nil {
+		return newTokens, nil
 	}
 
-	// If atomic revocation failed, check if token existed to detect token theft
-	storedToken, errLookup := s.repo.GetRefreshTokenByHash(ctx, tokenHash)
-	if errLookup == nil && storedToken.RevokedAt.Valid {
-		// Token theft detected: an already-revoked token was replayed.
-		// Invalidate the entire family of active refresh tokens for this compromised user.
-		_ = s.repo.RevokeAllUserRefreshTokens(ctx, storedToken.UserID)
+	// If atomic revocation failed, inspect the token to distinguish benign concurrent retries from replay theft.
+	if errors.Is(txErr, pgx.ErrNoRows) {
+		storedToken, errLookup := s.repo.GetRefreshTokenByHash(ctx, tokenHash)
+		if errLookup == nil && storedToken.RevokedAt.Valid && time.Since(storedToken.RevokedAt.Time) > 10*time.Second {
+			// Token theft detected beyond concurrent-retry grace window: revoke active family.
+			_ = s.repo.RevokeAllUserRefreshTokens(ctx, storedToken.UserID)
+		}
 	}
 
 	return nil, ErrInvalidRefreshToken
@@ -209,14 +238,15 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uuid.UUID, curr
 		return err
 	}
 
-	if err := s.repo.UpdateUserPassword(ctx, postgres.UpdateUserPasswordParams{
-		ID:           domain.UUIDToPgtype(userID),
-		PasswordHash: newHash,
-	}); err != nil {
-		return err
-	}
-
-	return s.repo.RevokeAllUserRefreshTokens(ctx, domain.UUIDToPgtype(userID))
+	return s.runInTx(ctx, func(q postgres.Querier) error {
+		if err := q.UpdateUserPassword(ctx, postgres.UpdateUserPasswordParams{
+			ID:           domain.UUIDToPgtype(userID),
+			PasswordHash: newHash,
+		}); err != nil {
+			return err
+		}
+		return q.RevokeAllUserRefreshTokens(ctx, domain.UUIDToPgtype(userID))
+	})
 }
 
 // RegisterPushToken stores or reassigns an Expo push token for the authenticated user.
@@ -256,6 +286,10 @@ func (s *AuthService) UnregisterPushToken(ctx context.Context, userID uuid.UUID,
 }
 
 func (s *AuthService) issueTokenPair(ctx context.Context, userID uuid.UUID) (*AuthTokens, error) {
+	return s.issueTokenPairWithRepo(ctx, s.repo, userID)
+}
+
+func (s *AuthService) issueTokenPairWithRepo(ctx context.Context, q postgres.Querier, userID uuid.UUID) (*AuthTokens, error) {
 	accessToken, err := s.secManager.GenerateAccessToken(userID)
 	if err != nil {
 		return nil, err
@@ -269,7 +303,7 @@ func (s *AuthService) issueTokenPair(ctx context.Context, userID uuid.UUID) (*Au
 	refreshTokenHash := hashToken(rawRefreshToken)
 	refreshExpiresAt := time.Now().Add(7 * 24 * time.Hour)
 
-	_, err = s.repo.CreateRefreshToken(ctx, postgres.CreateRefreshTokenParams{
+	_, err = q.CreateRefreshToken(ctx, postgres.CreateRefreshTokenParams{
 		UserID:    pgtype.UUID{Bytes: userID, Valid: true},
 		TokenHash: refreshTokenHash,
 		ExpiresAt: pgtype.Timestamptz{Time: refreshExpiresAt, Valid: true},

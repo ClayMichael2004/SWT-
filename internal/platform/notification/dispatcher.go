@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -29,6 +30,11 @@ type NotificationMessage struct {
 
 type Dispatcher interface {
 	Dispatch(ctx context.Context, msg NotificationMessage) error
+}
+
+// BatchDispatcher is an optional interface for dispatchers that can send multiple messages per HTTP round-trip.
+type BatchDispatcher interface {
+	DispatchBatch(ctx context.Context, msgs []NotificationMessage) error
 }
 
 // LoggerDispatcher logs notification events (default in dev/staging)
@@ -77,7 +83,10 @@ func (d *WebhookDispatcher) Dispatch(ctx context.Context, msg NotificationMessag
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("notification webhook returned status %d", resp.StatusCode)
@@ -140,7 +149,10 @@ func (d *ExpoPushDispatcher) Dispatch(ctx context.Context, msg NotificationMessa
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+	}()
 
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("expo push api returned status %d", resp.StatusCode)
@@ -157,6 +169,67 @@ func (d *ExpoPushDispatcher) Dispatch(ctx context.Context, msg NotificationMessa
 	}
 
 	return nil
+}
+
+// DispatchBatch sends up to 100 Expo push notifications per HTTP request.
+func (d *ExpoPushDispatcher) DispatchBatch(ctx context.Context, msgs []NotificationMessage) error {
+	if len(msgs) == 0 {
+		return nil
+	}
+	var payloads []map[string]interface{}
+	for _, msg := range msgs {
+		recipient := strings.TrimSpace(msg.Recipient)
+		if !strings.HasPrefix(recipient, "ExponentPushToken[") && !strings.HasPrefix(recipient, "ExpoPushToken[") {
+			continue
+		}
+		payloads = append(payloads, map[string]interface{}{
+			"to":        recipient,
+			"title":     msg.Title,
+			"body":      msg.Body,
+			"data":      msg.Data,
+			"sound":     "default",
+			"priority":  "high",
+			"channelId": "swt_reminders_v2",
+		})
+	}
+	if len(payloads) == 0 {
+		return nil
+	}
+
+	const maxBatch = 100
+	var errs []error
+	for start := 0; start < len(payloads); start += maxBatch {
+		end := start + maxBatch
+		if end > len(payloads) {
+			end = len(payloads)
+		}
+		bodyBytes, err := json.Marshal(payloads[start:end])
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.Endpoint, bytes.NewBuffer(bodyBytes))
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		if d.AccessToken != "" {
+			req.Header.Set("Authorization", "Bearer "+d.AccessToken)
+		}
+		resp, err := d.HTTPClient.Do(req)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			errs = append(errs, fmt.Errorf("expo push batch returned status %d", resp.StatusCode))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // MultiDispatcher broadcasts to multiple dispatchers and aggregates any delivery errors.
@@ -176,6 +249,27 @@ func (m *MultiDispatcher) Dispatch(ctx context.Context, msg NotificationMessage)
 		}
 		if err := d.Dispatch(ctx, msg); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *MultiDispatcher) DispatchBatch(ctx context.Context, msgs []NotificationMessage) error {
+	var errs []error
+	for _, d := range m.dispatchers {
+		if d == nil {
+			continue
+		}
+		if batcher, ok := d.(BatchDispatcher); ok {
+			if err := batcher.DispatchBatch(ctx, msgs); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		for _, msg := range msgs {
+			if err := d.Dispatch(ctx, msg); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

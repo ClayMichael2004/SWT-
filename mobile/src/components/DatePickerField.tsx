@@ -71,9 +71,9 @@ export const DatePickerField: React.FC<DatePickerFieldProps> = ({
 
   const formattedDisplay = useMemo(() => {
     const d = parseLocalDate(value, 0, 0);
-    if (!d) return 'Select date (YYYY-MM-DD)';
+    if (!d) return 'Select date';
     const monthShort = MONTH_NAMES[d.getMonth()].slice(0, 3);
-    return `${monthShort} ${d.getDate()}, ${d.getFullYear()} · ${formatLocalIsoDate(d)}`;
+    return `${monthShort} ${d.getDate()}, ${d.getFullYear()}`;
   }, [value]);
 
   const calendarCells = useMemo(() => {
@@ -102,7 +102,7 @@ export const DatePickerField: React.FC<DatePickerFieldProps> = ({
   const applyManualDate = () => {
     const normalized = normalizeFlexibleDate(manualDraft);
     if (!normalized) {
-      setManualError('Use valid YYYY-MM-DD format (e.g. 2026-12-08)');
+      setManualError('Enter a valid date (e.g. 2026-12-08)');
       return;
     }
     setManualError('');

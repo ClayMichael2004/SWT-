@@ -286,7 +286,7 @@ export const api = {
     if (!targetUrl) return false;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2500);
+      const timeoutId = setTimeout(() => controller.abort(), 8000);
       const res = await fetch(`${targetUrl}/healthz`, {
         method: 'GET',
         signal: controller.signal,
