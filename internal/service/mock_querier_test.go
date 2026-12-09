@@ -9,42 +9,48 @@ import (
 )
 
 type MockQuerier struct {
-	ClaimNotificationDispatchFunc       func(ctx context.Context, dedupKey string) (string, error)
-	CreateRefreshTokenFunc              func(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error)
-	CreateSubscriptionFunc              func(ctx context.Context, arg postgres.CreateSubscriptionParams) (postgres.Subscription, error)
-	CreateUserFunc                      func(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error)
-	CreateWarrantyFunc                  func(ctx context.Context, arg postgres.CreateWarrantyParams) (postgres.Warranty, error)
-	DeleteSubscriptionFunc               func(ctx context.Context, arg postgres.DeleteSubscriptionParams) (int64, error)
-	DeleteUserPushTokenFunc              func(ctx context.Context, arg postgres.DeleteUserPushTokenParams) error
-	DeleteWarrantyFunc                   func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error)
-	DeleteWarrantyReturningFunc          func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error)
-	GetExpiringWarrantiesFunc            func(ctx context.Context, daysAhead int32) ([]postgres.Warranty, error)
-	GetExpiringWarrantiesWithUserFunc    func(ctx context.Context, daysAhead int32) ([]postgres.GetExpiringWarrantiesWithUserRow, error)
-	GetRefreshTokenByHashFunc            func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
-	GetSubscriptionByIDFunc              func(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error)
-	GetSubscriptionSummaryByUserFunc     func(ctx context.Context, userID pgtype.UUID) ([]postgres.GetSubscriptionSummaryByUserRow, error)
-	GetUpcomingRenewalsFunc             func(ctx context.Context) ([]postgres.Subscription, error)
-	GetUpcomingRenewalsWithUserFunc     func(ctx context.Context) ([]postgres.GetUpcomingRenewalsWithUserRow, error)
-	GetUserAuthByIDFunc                 func(ctx context.Context, id pgtype.UUID) (postgres.User, error)
-	GetUserByEmailFunc                  func(ctx context.Context, email string) (postgres.User, error)
-	GetUserByIDFunc                     func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error)
-	GetValidRefreshTokenFunc            func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
-	GetWarrantyByIDFunc                 func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error)
-	ListSubscriptionsByUserFunc         func(ctx context.Context, userID pgtype.UUID) ([]postgres.Subscription, error)
-	ListSubscriptionsByUserPaginatedFunc func(ctx context.Context, arg postgres.ListSubscriptionsByUserPaginatedParams) ([]postgres.Subscription, error)
-	ListUserPushTokensFunc              func(ctx context.Context, userID pgtype.UUID) ([]string, error)
-	ListWarrantiesByUserFunc            func(ctx context.Context, userID pgtype.UUID) ([]postgres.Warranty, error)
-	ListWarrantiesByUserPaginatedFunc   func(ctx context.Context, arg postgres.ListWarrantiesByUserPaginatedParams) ([]postgres.Warranty, error)
-	PruneDispatchedNotificationsFunc     func(ctx context.Context) error
-	PruneExpiredRefreshTokensFunc        func(ctx context.Context) error
-	ReleaseNotificationDispatchFunc     func(ctx context.Context, dedupKey string) error
-	RevokeAllUserRefreshTokensFunc      func(ctx context.Context, userID pgtype.UUID) error
-	RevokeRefreshTokenFunc              func(ctx context.Context, tokenHash string) error
-	RevokeRefreshTokenIfValidFunc       func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
-	UpdateSubscriptionFunc              func(ctx context.Context, arg postgres.UpdateSubscriptionParams) (postgres.Subscription, error)
-	UpdateUserPasswordFunc              func(ctx context.Context, arg postgres.UpdateUserPasswordParams) error
-	UpdateWarrantyFunc                  func(ctx context.Context, arg postgres.UpdateWarrantyParams) (postgres.Warranty, error)
-	UpsertUserPushTokenFunc             func(ctx context.Context, arg postgres.UpsertUserPushTokenParams) (postgres.UserPushToken, error)
+	ClaimNotificationDispatchFunc                 func(ctx context.Context, dedupKey string) (string, error)
+	ConsumePasswordResetOTPIfValidFunc            func(ctx context.Context, id pgtype.UUID) (postgres.PasswordResetOtp, error)
+	CreatePasswordResetOTPFunc                    func(ctx context.Context, arg postgres.CreatePasswordResetOTPParams) (postgres.PasswordResetOtp, error)
+	CreateRefreshTokenFunc                        func(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error)
+	CreateSubscriptionFunc                        func(ctx context.Context, arg postgres.CreateSubscriptionParams) (postgres.Subscription, error)
+	CreateUserFunc                                func(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error)
+	CreateWarrantyFunc                            func(ctx context.Context, arg postgres.CreateWarrantyParams) (postgres.Warranty, error)
+	DeleteSubscriptionFunc                        func(ctx context.Context, arg postgres.DeleteSubscriptionParams) (int64, error)
+	DeleteUserPushTokenFunc                       func(ctx context.Context, arg postgres.DeleteUserPushTokenParams) error
+	DeleteWarrantyFunc                            func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error)
+	DeleteWarrantyReturningFunc                   func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error)
+	GetExpiringWarrantiesFunc                     func(ctx context.Context, daysAhead int32) ([]postgres.Warranty, error)
+	GetExpiringWarrantiesWithUserFunc             func(ctx context.Context, daysAhead int32) ([]postgres.GetExpiringWarrantiesWithUserRow, error)
+	GetLatestActivePasswordResetOTPByEmailFunc    func(ctx context.Context, email string) (postgres.PasswordResetOtp, error)
+	GetRefreshTokenByHashFunc                     func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	GetSubscriptionByIDFunc                       func(ctx context.Context, arg postgres.GetSubscriptionByIDParams) (postgres.Subscription, error)
+	GetSubscriptionSummaryByUserFunc              func(ctx context.Context, userID pgtype.UUID) ([]postgres.GetSubscriptionSummaryByUserRow, error)
+	GetUpcomingRenewalsFunc                      func(ctx context.Context) ([]postgres.Subscription, error)
+	GetUpcomingRenewalsWithUserFunc              func(ctx context.Context) ([]postgres.GetUpcomingRenewalsWithUserRow, error)
+	GetUserAuthByIDFunc                          func(ctx context.Context, id pgtype.UUID) (postgres.User, error)
+	GetUserByEmailFunc                           func(ctx context.Context, email string) (postgres.User, error)
+	GetUserByIDFunc                              func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error)
+	GetValidRefreshTokenFunc                     func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	GetWarrantyByIDFunc                          func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error)
+	IncrementPasswordResetOTPAttemptsFunc        func(ctx context.Context, id pgtype.UUID) (postgres.IncrementPasswordResetOTPAttemptsRow, error)
+	InvalidateActivePasswordResetOTPsByUserFunc  func(ctx context.Context, userID pgtype.UUID) error
+	ListSubscriptionsByUserFunc                  func(ctx context.Context, userID pgtype.UUID) ([]postgres.Subscription, error)
+	ListSubscriptionsByUserPaginatedFunc         func(ctx context.Context, arg postgres.ListSubscriptionsByUserPaginatedParams) ([]postgres.Subscription, error)
+	ListUserPushTokensFunc                       func(ctx context.Context, userID pgtype.UUID) ([]string, error)
+	ListWarrantiesByUserFunc                     func(ctx context.Context, userID pgtype.UUID) ([]postgres.Warranty, error)
+	ListWarrantiesByUserPaginatedFunc            func(ctx context.Context, arg postgres.ListWarrantiesByUserPaginatedParams) ([]postgres.Warranty, error)
+	PruneDispatchedNotificationsFunc             func(ctx context.Context) error
+	PruneExpiredPasswordResetOTPsFunc            func(ctx context.Context) error
+	PruneExpiredRefreshTokensFunc                func(ctx context.Context) error
+	ReleaseNotificationDispatchFunc              func(ctx context.Context, dedupKey string) error
+	RevokeAllUserRefreshTokensFunc               func(ctx context.Context, userID pgtype.UUID) error
+	RevokeRefreshTokenFunc                       func(ctx context.Context, tokenHash string) error
+	RevokeRefreshTokenIfValidFunc                func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error)
+	UpdateSubscriptionFunc                       func(ctx context.Context, arg postgres.UpdateSubscriptionParams) (postgres.Subscription, error)
+	UpdateUserPasswordFunc                       func(ctx context.Context, arg postgres.UpdateUserPasswordParams) error
+	UpdateWarrantyFunc                           func(ctx context.Context, arg postgres.UpdateWarrantyParams) (postgres.Warranty, error)
+	UpsertUserPushTokenFunc                      func(ctx context.Context, arg postgres.UpsertUserPushTokenParams) (postgres.UserPushToken, error)
 }
 
 var _ postgres.Querier = (*MockQuerier)(nil)
@@ -54,6 +60,20 @@ func (m *MockQuerier) ClaimNotificationDispatch(ctx context.Context, dedupKey st
 		return m.ClaimNotificationDispatchFunc(ctx, dedupKey)
 	}
 	return dedupKey, nil
+}
+
+func (m *MockQuerier) ConsumePasswordResetOTPIfValid(ctx context.Context, id pgtype.UUID) (postgres.PasswordResetOtp, error) {
+	if m.ConsumePasswordResetOTPIfValidFunc != nil {
+		return m.ConsumePasswordResetOTPIfValidFunc(ctx, id)
+	}
+	return postgres.PasswordResetOtp{}, nil
+}
+
+func (m *MockQuerier) CreatePasswordResetOTP(ctx context.Context, arg postgres.CreatePasswordResetOTPParams) (postgres.PasswordResetOtp, error) {
+	if m.CreatePasswordResetOTPFunc != nil {
+		return m.CreatePasswordResetOTPFunc(ctx, arg)
+	}
+	return postgres.PasswordResetOtp{}, nil
 }
 
 func (m *MockQuerier) CreateRefreshToken(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error) {
@@ -126,6 +146,13 @@ func (m *MockQuerier) GetExpiringWarrantiesWithUser(ctx context.Context, daysAhe
 	return nil, nil
 }
 
+func (m *MockQuerier) GetLatestActivePasswordResetOTPByEmail(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+	if m.GetLatestActivePasswordResetOTPByEmailFunc != nil {
+		return m.GetLatestActivePasswordResetOTPByEmailFunc(ctx, email)
+	}
+	return postgres.PasswordResetOtp{}, nil
+}
+
 func (m *MockQuerier) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
 	if m.GetRefreshTokenByHashFunc != nil {
 		return m.GetRefreshTokenByHashFunc(ctx, tokenHash)
@@ -196,6 +223,20 @@ func (m *MockQuerier) GetWarrantyByID(ctx context.Context, arg postgres.GetWarra
 	return postgres.Warranty{}, nil
 }
 
+func (m *MockQuerier) IncrementPasswordResetOTPAttempts(ctx context.Context, id pgtype.UUID) (postgres.IncrementPasswordResetOTPAttemptsRow, error) {
+	if m.IncrementPasswordResetOTPAttemptsFunc != nil {
+		return m.IncrementPasswordResetOTPAttemptsFunc(ctx, id)
+	}
+	return postgres.IncrementPasswordResetOTPAttemptsRow{}, nil
+}
+
+func (m *MockQuerier) InvalidateActivePasswordResetOTPsByUser(ctx context.Context, userID pgtype.UUID) error {
+	if m.InvalidateActivePasswordResetOTPsByUserFunc != nil {
+		return m.InvalidateActivePasswordResetOTPsByUserFunc(ctx, userID)
+	}
+	return nil
+}
+
 func (m *MockQuerier) ListSubscriptionsByUser(ctx context.Context, userID pgtype.UUID) ([]postgres.Subscription, error) {
 	if m.ListSubscriptionsByUserFunc != nil {
 		return m.ListSubscriptionsByUserFunc(ctx, userID)
@@ -234,6 +275,13 @@ func (m *MockQuerier) ListWarrantiesByUserPaginated(ctx context.Context, arg pos
 func (m *MockQuerier) PruneDispatchedNotifications(ctx context.Context) error {
 	if m.PruneDispatchedNotificationsFunc != nil {
 		return m.PruneDispatchedNotificationsFunc(ctx)
+	}
+	return nil
+}
+
+func (m *MockQuerier) PruneExpiredPasswordResetOTPs(ctx context.Context) error {
+	if m.PruneExpiredPasswordResetOTPsFunc != nil {
+		return m.PruneExpiredPasswordResetOTPsFunc(ctx)
 	}
 	return nil
 }
