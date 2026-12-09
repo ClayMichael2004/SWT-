@@ -1,6 +1,8 @@
 package security_test
 
 import (
+	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +10,7 @@ import (
 	"swt-backend/internal/platform/security"
 
 	"github.com/google/uuid"
+	"golang.org/x/crypto/argon2"
 )
 
 func TestPasswordHashingAndVerification(t *testing.T) {
@@ -37,6 +40,21 @@ func TestPasswordHashingAndVerification(t *testing.T) {
 	// Verify with malformed hash
 	if err := sm.VerifyPassword(password, "malformed_hash"); err != security.ErrHashMismatch {
 		t.Errorf("VerifyPassword with malformed hash: want ErrHashMismatch, got %v", err)
+	}
+
+	// Verify legacy Argon2id hash (m=65536,t=1,p=4) compatibility
+	legacySalt := []byte("1234567890123456")
+	legacyKey := argon2.IDKey([]byte(password), legacySalt, 1, 64*1024, 4, 32)
+	legacyHash := fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
+		argon2.Version, 64*1024, 1, 4,
+		base64.RawStdEncoding.EncodeToString(legacySalt),
+		base64.RawStdEncoding.EncodeToString(legacyKey),
+	)
+	if err := sm.VerifyPassword(password, legacyHash); err != nil {
+		t.Errorf("VerifyPassword failed on valid legacy m=65536,t=1,p=4 hash: %v", err)
+	}
+	if err := sm.VerifyPassword("WrongPassword123!", legacyHash); err != security.ErrHashMismatch {
+		t.Errorf("VerifyPassword legacy hash should reject wrong password, got %v", err)
 	}
 
 	// Verify minimum password length rejection (< 8 characters)
