@@ -32,6 +32,7 @@ type CreateSubscriptionRequest struct {
 	NextBillingDate    time.Time `json:"next_billing_date"`
 	ReminderDaysBefore int32     `json:"reminder_days_before"`
 	ReminderTime       string    `json:"reminder_time"`
+	ClientID           string    `json:"client_id,omitempty" binding:"omitempty,max=100"`
 }
 
 type UpdateSubscriptionRequest struct {
@@ -106,6 +107,7 @@ func (s *SubscriptionService) CreateSubscription(ctx context.Context, userID uui
 		NextBillingDate:    domain.DateToPgtype(req.NextBillingDate),
 		ReminderDaysBefore: req.ReminderDaysBefore,
 		ReminderTime:       req.ReminderTime,
+		ClientID:           domain.TextToPgtype(req.ClientID),
 	})
 	if err != nil {
 		return nil, err
@@ -274,6 +276,32 @@ func (s *SubscriptionService) GetUpcomingRenewals(ctx context.Context) ([]domain
 		result[i] = *mapSubscriptionFromDB(sub)
 	}
 	return result, nil
+}
+
+// GetSummary aggregates subscription counts and normalized monthly spend in PostgreSQL.
+func (s *SubscriptionService) GetSummary(ctx context.Context, userID uuid.UUID) (*SubscriptionSummary, error) {
+	rows, err := s.repo.GetSubscriptionSummaryByUser(ctx, domain.UUIDToPgtype(userID))
+	if err != nil {
+		return nil, err
+	}
+
+	summary := &SubscriptionSummary{
+		TotalCount:      0,
+		ActiveCount:     0,
+		MonthlyBurnRate: make(map[string]float64),
+	}
+	for _, row := range rows {
+		summary.TotalCount += int(row.TotalCount)
+		summary.ActiveCount += int(row.ActiveCount)
+		if row.ActiveCount > 0 || row.MonthlyBurn > 0 {
+			curr := row.Currency
+			if curr == "" {
+				curr = "USD"
+			}
+			summary.MonthlyBurnRate[curr] += row.MonthlyBurn
+		}
+	}
+	return summary, nil
 }
 
 func (s *SubscriptionService) CalculateSummary(subs []domain.Subscription) SubscriptionSummary {
