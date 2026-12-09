@@ -60,15 +60,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// PostgreSQL connection pool
+	// PostgreSQL connection pool tuned for Neon Free scale-to-zero and low memory
 	poolConfig, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
 		log.Fatalf("Unable to parse DB config: %v", err)
 	}
-	poolConfig.MaxConns = 25
-	poolConfig.MinConns = 5
-	poolConfig.MaxConnIdleTime = 15 * time.Minute
-	poolConfig.MaxConnLifetime = 1 * time.Hour
+	poolConfig.MaxConns = 6
+	poolConfig.MinConns = 0
+	poolConfig.MaxConnIdleTime = 2 * time.Minute
+	poolConfig.MaxConnLifetime = 30 * time.Minute
+	poolConfig.HealthCheckPeriod = 2 * time.Minute
+	poolConfig.ConnConfig.ConnectTimeout = 10 * time.Second
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolConfig)
 	if err != nil {
@@ -80,6 +82,10 @@ func main() {
 		log.Fatalf("Database ping failed: %v", err)
 	}
 	log.Println("Database connection pool established successfully")
+
+	if err := ensureSchemaUpgrades(ctx, pool); err != nil {
+		log.Printf("[DB WARN] Startup schema upgrade notice: %v", err)
+	}
 
 	// Storage & Notifications
 	storageProvider := storage.NewStorageFromEnv()
@@ -95,10 +101,11 @@ func main() {
 
 	// Security & Services
 	queries := postgres.New(pool)
+	txRunner := service.NewPGXTxRunner(pool)
 	secManager := security.NewSecurityManager(jwtSecret, 15*time.Minute)
-	authService := service.NewAuthService(queries, secManager)
+	authService := service.NewAuthService(queries, secManager).WithTxRunner(txRunner)
 	subService := service.NewSubscriptionService(queries)
-	warrantyService := service.NewWarrantyService(queries, storageProvider)
+	warrantyService := service.NewWarrantyService(queries, storageProvider).WithTxRunner(txRunner)
 
 	// HTTP Handlers
 	authHandler := httpHandler.NewAuthHandler(authService)
@@ -124,13 +131,15 @@ func main() {
 	}
 	router := gin.New()
 
-	// Defend against X-Forwarded-For IP spoofing: only trust explicitly configured reverse proxies
+	// Defend against X-Forwarded-For IP spoofing while supporting Render's reverse proxy
 	if trustedProxies := os.Getenv("TRUSTED_PROXIES"); trustedProxies != "" {
 		proxies := strings.Split(trustedProxies, ",")
 		for i := range proxies {
 			proxies[i] = strings.TrimSpace(proxies[i])
 		}
 		_ = router.SetTrustedProxies(proxies)
+	} else if os.Getenv("RENDER") == "true" {
+		_ = router.SetTrustedProxies([]string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.1/32"})
 	} else {
 		_ = router.SetTrustedProxies(nil)
 	}
@@ -232,4 +241,29 @@ func main() {
 		log.Fatalf("Server forced to shutdown: %v", err)
 	}
 	log.Println("Server exited cleanly")
+}
+
+// ensureSchemaUpgrades idempotently applies 000003 performance indexes and client_id columns on boot.
+func ensureSchemaUpgrades(ctx context.Context, pool *pgxpool.Pool) error {
+	upgradeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	statements := []string{
+		`ALTER TABLE subscriptions ADD COLUMN IF NOT EXISTS client_id TEXT`,
+		`ALTER TABLE warranties ADD COLUMN IF NOT EXISTS client_id TEXT`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_subscriptions_user_client_id ON subscriptions(user_id, client_id) WHERE client_id IS NOT NULL`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_warranties_user_client_id ON warranties(user_id, client_id) WHERE client_id IS NOT NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_subscriptions_active_remind_date ON subscriptions ((next_billing_date - reminder_days_before)) WHERE is_active = TRUE`,
+		`CREATE INDEX IF NOT EXISTS idx_warranties_expiry_date ON warranties(expiry_date)`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_active_user ON refresh_tokens(user_id) WHERE revoked_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens(expires_at)`,
+		`DO $$ BEGIN ALTER TABLE warranties ADD CONSTRAINT chk_warranties_expiry_gte_purchase CHECK (expiry_date >= purchase_date) NOT VALID; EXCEPTION WHEN duplicate_object THEN null; END $$`,
+	}
+
+	for _, stmt := range statements {
+		if _, err := pool.Exec(upgradeCtx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
 }
