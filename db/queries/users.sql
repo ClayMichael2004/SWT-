@@ -72,3 +72,48 @@ WHERE user_id = $1 AND revoked_at IS NULL;
 DELETE FROM refresh_tokens
 WHERE expires_at < NOW() - INTERVAL '7 days'
    OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '7 days');
+
+-- name: CreatePasswordResetOTP :one
+INSERT INTO password_reset_otps (
+    user_id,
+    email,
+    otp_hash,
+    expires_at
+) VALUES (
+    $1, $2, $3, $4
+)
+RETURNING id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at;
+
+-- name: GetLatestActivePasswordResetOTPByEmail :one
+SELECT id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at
+FROM password_reset_otps
+WHERE email = $1
+  AND consumed_at IS NULL
+ORDER BY created_at DESC
+LIMIT 1;
+
+-- name: InvalidateActivePasswordResetOTPsByUser :exec
+UPDATE password_reset_otps
+SET consumed_at = NOW()
+WHERE user_id = $1 AND consumed_at IS NULL;
+
+-- name: IncrementPasswordResetOTPAttempts :one
+UPDATE password_reset_otps
+SET attempts = attempts + 1,
+    consumed_at = CASE WHEN attempts + 1 >= 5 THEN NOW() ELSE consumed_at END
+WHERE id = $1
+RETURNING attempts, consumed_at;
+
+-- name: ConsumePasswordResetOTPIfValid :one
+UPDATE password_reset_otps
+SET consumed_at = NOW()
+WHERE id = $1
+  AND consumed_at IS NULL
+  AND expires_at > NOW()
+  AND attempts < 5
+RETURNING id, user_id, email, otp_hash, attempts, expires_at, consumed_at, created_at;
+
+-- name: PruneExpiredPasswordResetOTPs :exec
+DELETE FROM password_reset_otps
+WHERE expires_at < NOW() - INTERVAL '1 day'
+   OR (consumed_at IS NOT NULL AND consumed_at < NOW() - INTERVAL '1 day');
