@@ -1,14 +1,11 @@
 export const AUTO_LOCK_OPTIONS = [
-  { label: 'Every time', shortLabel: 'Always', minutes: -1 },
-  { label: '24 hours', shortLabel: '24h', minutes: 1440 },
-  { label: '7 days', shortLabel: '7d', minutes: 10080 },
-  { label: '14 days', shortLabel: '14d', minutes: 20160 },
-  { label: '30 days', shortLabel: '30d', minutes: 43200 },
+  { label: 'When reopened', shortLabel: 'Reopen', minutes: -1 },
+  { label: '15 min', shortLabel: '15m', minutes: 15 },
+  { label: '1 hour', shortLabel: '1h', minutes: 60 },
   { label: 'Off', shortLabel: 'Off', minutes: 0 },
 ] as const;
 
-export const DEFAULT_AUTO_LOCK_MINUTES = 10080; // 7 days
-export const EVERY_TIME_GRACE_MS = 15_000; // 15 seconds
+export const DEFAULT_AUTO_LOCK_MINUTES = 15; // Locks on every cold start and after 15m in background tabs
 
 export interface ShouldLockParams {
   lastActiveAt: number | null;
@@ -28,11 +25,12 @@ export function shouldLockForInactivity({
   if (suppressAutoLock) return false;
   if (autoLockMinutes === 0) return false;
 
-  if (autoLockMinutes === -1) {
-    if (isColdStart) return true;
-    if (lastActiveAt === null) return true;
-    return now - lastActiveAt >= EVERY_TIME_GRACE_MS;
-  }
+  // Cold launch (app closed or swiped away from recents) always asks for Fingerprint / PIN
+  if (isColdStart) return true;
+
+  // Warm resume from recent tabs:
+  // -1 ("When reopened") stays unlocked while alive in recent tabs
+  if (autoLockMinutes === -1) return false;
 
   if (autoLockMinutes > 0) {
     if (lastActiveAt === null) return false;
@@ -45,9 +43,9 @@ export function shouldLockForInactivity({
 export function formatAutoLockLabel(minutes: number): string {
   const match = AUTO_LOCK_OPTIONS.find((opt) => opt.minutes === minutes);
   if (match) return match.label;
-  if (minutes < 60) return `${minutes}m`;
-  if (minutes < 1440) return `${Math.round(minutes / 60)} hours`;
-  return `${Math.round(minutes / 1440)} days`;
+  if (minutes < 60) return `${minutes} min`;
+  if (minutes < 1440) return `${Math.round(minutes / 60)}h`;
+  return `${Math.round(minutes / 1440)}d`;
 }
 
 export function formatLastActiveAgo(
