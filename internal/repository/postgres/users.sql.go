@@ -189,6 +189,17 @@ func (q *Queries) GetValidRefreshToken(ctx context.Context, tokenHash string) (R
 	return i, err
 }
 
+const pruneExpiredRefreshTokens = `-- name: PruneExpiredRefreshTokens :exec
+DELETE FROM refresh_tokens
+WHERE expires_at < NOW() - INTERVAL '7 days'
+   OR (revoked_at IS NOT NULL AND revoked_at < NOW() - INTERVAL '7 days')
+`
+
+func (q *Queries) PruneExpiredRefreshTokens(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, pruneExpiredRefreshTokens)
+	return err
+}
+
 const revokeAllUserRefreshTokens = `-- name: RevokeAllUserRefreshTokens :exec
 UPDATE refresh_tokens
 SET revoked_at = NOW()
