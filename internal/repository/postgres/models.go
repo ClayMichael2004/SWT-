@@ -36,6 +36,7 @@ type Subscription struct {
 	CreatedAt          pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt          pgtype.Timestamptz `json:"updated_at"`
 	ReminderTime       string             `json:"reminder_time"`
+	ClientID           pgtype.Text        `json:"client_id"`
 }
 
 type User struct {
@@ -74,4 +75,5 @@ type Warranty struct {
 	SupportUrl         pgtype.Text        `json:"support_url"`
 	ReminderDaysBefore int32              `json:"reminder_days_before"`
 	ReminderTime       string             `json:"reminder_time"`
+	ClientID           pgtype.Text        `json:"client_id"`
 }

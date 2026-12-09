@@ -19,10 +19,12 @@ type Querier interface {
 	DeleteSubscription(ctx context.Context, arg DeleteSubscriptionParams) (int64, error)
 	DeleteUserPushToken(ctx context.Context, arg DeleteUserPushTokenParams) error
 	DeleteWarranty(ctx context.Context, arg DeleteWarrantyParams) (int64, error)
+	DeleteWarrantyReturning(ctx context.Context, arg DeleteWarrantyReturningParams) (pgtype.Text, error)
 	GetExpiringWarranties(ctx context.Context, daysAhead int32) ([]Warranty, error)
 	GetExpiringWarrantiesWithUser(ctx context.Context, daysAhead int32) ([]GetExpiringWarrantiesWithUserRow, error)
 	GetRefreshTokenByHash(ctx context.Context, tokenHash string) (RefreshToken, error)
 	GetSubscriptionByID(ctx context.Context, arg GetSubscriptionByIDParams) (Subscription, error)
+	GetSubscriptionSummaryByUser(ctx context.Context, userID pgtype.UUID) ([]GetSubscriptionSummaryByUserRow, error)
 	GetUpcomingRenewals(ctx context.Context) ([]Subscription, error)
 	GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomingRenewalsWithUserRow, error)
 	GetUserAuthByID(ctx context.Context, id pgtype.UUID) (User, error)
@@ -36,6 +38,7 @@ type Querier interface {
 	ListWarrantiesByUser(ctx context.Context, userID pgtype.UUID) ([]Warranty, error)
 	ListWarrantiesByUserPaginated(ctx context.Context, arg ListWarrantiesByUserPaginatedParams) ([]Warranty, error)
 	PruneDispatchedNotifications(ctx context.Context) error
+	PruneExpiredRefreshTokens(ctx context.Context) error
 	ReleaseNotificationDispatch(ctx context.Context, dedupKey string) error
 	RevokeAllUserRefreshTokens(ctx context.Context, userID pgtype.UUID) error
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
