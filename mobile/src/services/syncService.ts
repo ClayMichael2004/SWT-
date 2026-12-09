@@ -62,10 +62,71 @@ async function resolveRemoteReceiptUrl(receiptUrl?: string): Promise<string | un
   return undefined;
 }
 
+export interface SessionResult {
+  ok: boolean;
+  errorCode?: string;
+  errorReason?: string;
+}
+
+function describeSyncError(err: unknown): { errorCode: string; errorReason: string } {
+  if (err instanceof ApiError) {
+    if (err.code === 'CLOUD_NOT_CONFIGURED') {
+      return {
+        errorCode: 'CLOUD_NOT_CONFIGURED',
+        errorReason: 'Cloud server URL is not set in this build.',
+      };
+    }
+    if (err.code === 'USER_EXISTS' || err.status === 409) {
+      return {
+        errorCode: 'ACCOUNT_EXISTS_RESET_NEEDED',
+        errorReason: 'This email is already in cloud. Use Forgot PIN -> Email code to reconnect.',
+      };
+    }
+    if (err.status === 400) {
+      return {
+        errorCode: err.code || 'VALIDATION_ERROR',
+        errorReason: err.message || 'Check your account email format.',
+      };
+    }
+    if (err.status === 401) {
+      return {
+        errorCode: 'UNAUTHORIZED',
+        errorReason: 'Cloud login mismatch. Reset via email code in Settings or Login.',
+      };
+    }
+    if (err.status === 429) {
+      return {
+        errorCode: 'RATE_LIMITED',
+        errorReason: 'Too many attempts. Waiting a moment before retrying.',
+      };
+    }
+    return {
+      errorCode: err.code || `HTTP_${err.status}`,
+      errorReason: err.message || 'Cloud server could not process sync right now.',
+    };
+  }
+  const msg = err instanceof Error ? err.message : '';
+  if (msg.toLowerCase().includes('abort')) {
+    return {
+      errorCode: 'TIMEOUT',
+      errorReason: 'Server is waking up — will retry automatically.',
+    };
+  }
+  return {
+    errorCode: 'NETWORK_ERROR',
+    errorReason: 'No internet connection. Changes are saved safely on this phone.',
+  };
+}
+
+const HEALTH_CACHE_MS = 60_000;
+
 class SyncService {
   private isSyncing = false;
   private queueLocks = new Map<string, Promise<void>>();
+  private inFlightSession = new Map<string, Promise<SessionResult>>();
   private lastPullByUser = new Map<string, number>();
+  private lastErrorByUser = new Map<string, { errorCode: string; errorReason: string }>();
+  private lastHealthyAt = 0;
   private tokenCallbackBound = false;
 
   private bindTokenCallback(user: AuthUser) {
@@ -195,59 +256,171 @@ class SyncService {
     });
   }
 
-  async ensureBackendSession(user: AuthUser, pin?: string): Promise<boolean> {
-    this.bindTokenCallback(user);
-    const isOnline = await api.checkHealth();
-    if (!isOnline) return false;
+  getLastError(userId: string): { errorCode: string; errorReason: string } | undefined {
+    return this.lastErrorByUser.get(userId);
+  }
 
-    const storedAuth = await storage.loadAuth();
-    if (storedAuth.tokens?.access_token) {
-      api.setAuthToken(storedAuth.tokens.access_token);
-      if (storedAuth.tokens.refresh_token) {
-        api.setRefreshToken(storedAuth.tokens.refresh_token);
-      }
-      return true;
+  clearLastError(userId: string): void {
+    this.lastErrorByUser.delete(userId);
+  }
+
+  async ensureBackendSession(
+    user: AuthUser,
+    pin?: string,
+    options?: { isNewUser?: boolean; forceRefresh?: boolean }
+  ): Promise<boolean> {
+    const res = await this.ensureBackendSessionDetailed(user, pin, options);
+    return res.ok;
+  }
+
+  private async ensureBackendSessionDetailed(
+    user: AuthUser,
+    pin?: string,
+    options?: { isNewUser?: boolean; forceRefresh?: boolean }
+  ): Promise<SessionResult> {
+    const inflight = this.inFlightSession.get(user.id);
+    if (inflight && !options?.forceRefresh) {
+      return inflight;
     }
 
-    const syncSecret =
-      user.backendPassword || (await storage.getOrCreateSyncSecret(user.id));
-
-    try {
-      const loginRes = await api.login(user.email, syncSecret);
-      if (loginRes?.tokens?.access_token) {
-        await storage.saveAuth(user, loginRes.tokens);
-        return true;
+    const promise = (async (): Promise<SessionResult> => {
+      this.bindTokenCallback(user);
+      if (!api.getApiBaseUrl()) {
+        const res = {
+          ok: false,
+          errorCode: 'CLOUD_NOT_CONFIGURED',
+          errorReason: 'Cloud server URL is not set in this build.',
+        };
+        this.lastErrorByUser.set(user.id, { errorCode: res.errorCode, errorReason: res.errorReason });
+        return res;
       }
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 401 && pin) {
-        try {
-          const legacySecret = getBackendSecret(user.email, pin);
-          const legacyLogin = await api.login(user.email, legacySecret);
-          if (legacyLogin?.tokens?.access_token) {
-            await api.changePassword(legacySecret, syncSecret).catch(() => {});
-            const freshLogin = await api.login(user.email, syncSecret).catch(() => legacyLogin);
-            await storage.saveAuth(user, freshLogin.tokens);
-            return true;
+
+      const recentlyHealthy =
+        !options?.forceRefresh &&
+        this.lastHealthyAt > 0 &&
+        Date.now() - this.lastHealthyAt < HEALTH_CACHE_MS;
+      const isOnline = recentlyHealthy ? true : await api.checkHealth(undefined, 25000);
+      if (!isOnline) {
+        this.lastHealthyAt = 0;
+        const res = {
+          ok: false,
+          errorCode: 'SERVER_UNREACHABLE',
+          errorReason: 'Cloud server is waking up or unreachable right now.',
+        };
+        this.lastErrorByUser.set(user.id, { errorCode: res.errorCode, errorReason: res.errorReason });
+        return res;
+      }
+      if (!recentlyHealthy) {
+        this.lastHealthyAt = Date.now();
+      }
+
+      if (!options?.forceRefresh && !options?.isNewUser) {
+        const storedAuth = await storage.loadAuth();
+        if (storedAuth.user?.id === user.id && storedAuth.tokens?.access_token) {
+          api.setAuthToken(storedAuth.tokens.access_token);
+          if (storedAuth.tokens.refresh_token) {
+            api.setRefreshToken(storedAuth.tokens.refresh_token);
           }
-        } catch {
-          // continue to registration check
+          this.lastErrorByUser.delete(user.id);
+          return { ok: true };
+        }
+      }
+
+      const syncSecret =
+        user.backendPassword || (await storage.getOrCreateSyncSecret(user.id));
+
+      // Fresh signups register directly first instead of wasting 2 failed /login calls against rate limits
+      if (options?.isNewUser) {
+        try {
+          await api.register(user.email, syncSecret, user.currency || 'USD');
+          const loginRes = await api.login(user.email, syncSecret);
+          if (loginRes?.tokens?.access_token) {
+            await storage.saveAuth(user, loginRes.tokens);
+            this.lastErrorByUser.delete(user.id);
+            return { ok: true };
+          }
+        } catch (regErr) {
+          if (!(regErr instanceof ApiError && regErr.status === 409)) {
+            const described = describeSyncError(regErr);
+            this.lastErrorByUser.set(user.id, described);
+            return { ok: false, ...described };
+          }
+          // 409 USER_EXISTS: try logging in with our sync secret or fallback below
+          try {
+            const loginRes = await api.login(user.email, syncSecret);
+            if (loginRes?.tokens?.access_token) {
+              await storage.saveAuth(user, loginRes.tokens);
+              this.lastErrorByUser.delete(user.id);
+              return { ok: true };
+            }
+          } catch {
+            const res = {
+              ok: false,
+              errorCode: 'ACCOUNT_EXISTS_RESET_NEEDED',
+              errorReason: 'This email is already registered in cloud. Use Forgot PIN -> Email code to reconnect.',
+            };
+            this.lastErrorByUser.set(user.id, { errorCode: res.errorCode, errorReason: res.errorReason });
+            return res;
+          }
         }
       }
 
       try {
-        await api.register(user.email, syncSecret, user.currency || 'USD');
         const loginRes = await api.login(user.email, syncSecret);
         if (loginRes?.tokens?.access_token) {
           await storage.saveAuth(user, loginRes.tokens);
-          return true;
+          this.lastErrorByUser.delete(user.id);
+          return { ok: true };
         }
-      } catch (regErr) {
-        console.warn('Backend user registration / login notice:', regErr);
-        return false;
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && pin) {
+          try {
+            const legacySecret = getBackendSecret(user.email, pin);
+            const legacyLogin = await api.login(user.email, legacySecret);
+            if (legacyLogin?.tokens?.access_token) {
+              await api.changePassword(legacySecret, syncSecret).catch(() => {});
+              const freshLogin = await api.login(user.email, syncSecret).catch(() => legacyLogin);
+              await storage.saveAuth(user, freshLogin.tokens);
+              this.lastErrorByUser.delete(user.id);
+              return { ok: true };
+            }
+          } catch {
+            // continue to registration attempt
+          }
+        }
+
+        try {
+          await api.register(user.email, syncSecret, user.currency || 'USD');
+          const loginRes = await api.login(user.email, syncSecret);
+          if (loginRes?.tokens?.access_token) {
+            await storage.saveAuth(user, loginRes.tokens);
+            this.lastErrorByUser.delete(user.id);
+            return { ok: true };
+          }
+        } catch (regErr) {
+          const described = describeSyncError(regErr);
+          console.warn('Backend user registration / login notice:', described.errorCode, regErr);
+          this.lastErrorByUser.set(user.id, described);
+          return { ok: false, ...described };
+        }
+      }
+
+      const fallback = {
+        errorCode: 'AUTH_FAILED',
+        errorReason: 'Could not authenticate with cloud server.',
+      };
+      this.lastErrorByUser.set(user.id, fallback);
+      return { ok: false, ...fallback };
+    })();
+
+    this.inFlightSession.set(user.id, promise);
+    try {
+      return await promise;
+    } finally {
+      if (this.inFlightSession.get(user.id) === promise) {
+        this.inFlightSession.delete(user.id);
       }
     }
-
-    return false;
   }
 
   private async flushQueueLocked(user: AuthUser): Promise<{ flushedAll: boolean; processedCount: number }> {
@@ -438,9 +611,11 @@ class SyncService {
     remainingCount: number;
     subscriptions: Subscription[];
     warranties: Warranty[];
+    errorCode?: string;
+    errorReason?: string;
   }> {
-    const hasSession = await this.ensureBackendSession(user, pin);
-    if (!hasSession) {
+    const session = await this.ensureBackendSessionDetailed(user, pin);
+    if (!session.ok) {
       const [subs, wars, q] = await Promise.all([
         storage.loadSubscriptions(user.id),
         storage.loadWarranties(user.id),
@@ -453,6 +628,8 @@ class SyncService {
         remainingCount: q.length,
         subscriptions: subs,
         warranties: wars,
+        errorCode: session.errorCode,
+        errorReason: session.errorReason,
       };
     }
 
@@ -482,6 +659,8 @@ class SyncService {
     flushedCount: number;
     subscriptions: Subscription[];
     warranties: Warranty[];
+    errorCode?: string;
+    errorReason?: string;
   }> {
     const minIntervalMs = opts?.minIntervalMs ?? PASSIVE_PULL_COOLDOWN_MS;
     const hasPending = await this.hasPendingTasks(user.id);
@@ -510,6 +689,8 @@ class SyncService {
         flushedCount: flushed.processedCount,
         subscriptions: flushed.subscriptions,
         warranties: flushed.warranties,
+        errorCode: flushed.errorCode,
+        errorReason: flushed.errorReason,
       };
     }
 
@@ -522,16 +703,21 @@ class SyncService {
       flushedCount: Math.max(0, pendingBefore - pendingAfter),
       subscriptions: res.subscriptions,
       warranties: res.warranties,
+      errorCode: res.errorCode,
+      errorReason: res.errorReason,
     };
   }
 
   async syncAll(
     user: AuthUser,
-    pin?: string
+    pin?: string,
+    options?: { isNewUser?: boolean }
   ): Promise<{
     subscriptions: Subscription[];
     warranties: Warranty[];
     isOnline: boolean;
+    errorCode?: string;
+    errorReason?: string;
   }> {
     if (this.isSyncing) {
       const [localSubs, localWars] = await Promise.all([
@@ -543,12 +729,20 @@ class SyncService {
 
     this.isSyncing = true;
     try {
-      const hasSession = await this.ensureBackendSession(user, pin);
+      let session = await this.ensureBackendSessionDetailed(user, pin, {
+        isNewUser: options?.isNewUser,
+      });
       let localSubs = await storage.loadSubscriptions(user.id);
       let localWars = await storage.loadWarranties(user.id);
 
-      if (!hasSession) {
-        return { subscriptions: localSubs, warranties: localWars, isOnline: false };
+      if (!session.ok) {
+        return {
+          subscriptions: localSubs,
+          warranties: localWars,
+          isOnline: false,
+          errorCode: session.errorCode,
+          errorReason: session.errorReason,
+        };
       }
 
       // Single serialized flush inside already-verified session
@@ -557,10 +751,36 @@ class SyncService {
       localSubs = await storage.loadSubscriptions(user.id);
       localWars = await storage.loadWarranties(user.id);
 
-      const [remoteSubs, remoteWars] = await Promise.all([
-        api.listSubscriptions(),
-        api.listWarranties(),
-      ]);
+      let remoteSubs: Subscription[];
+      let remoteWars: Warranty[];
+      try {
+        [remoteSubs, remoteWars] = await Promise.all([
+          api.listSubscriptions(),
+          api.listWarranties(),
+        ]);
+      } catch (listErr) {
+        if (listErr instanceof ApiError && listErr.status === 401) {
+          await storage.saveAuth(user, null);
+          api.setAuthToken(null);
+          api.setRefreshToken(null);
+          session = await this.ensureBackendSessionDetailed(user, pin, { forceRefresh: true });
+          if (!session.ok) {
+            return {
+              subscriptions: localSubs,
+              warranties: localWars,
+              isOnline: false,
+              errorCode: session.errorCode,
+              errorReason: session.errorReason,
+            };
+          }
+          [remoteSubs, remoteWars] = await Promise.all([
+            api.listSubscriptions(),
+            api.listWarranties(),
+          ]);
+        } else {
+          throw listErr;
+        }
+      }
 
       // O(N + M) subscription reconciliation via Map indexes
       const syncedSubsById = new Map<string, Subscription>();
@@ -695,6 +915,7 @@ class SyncService {
       await storage.saveSubscriptions(updatedLocalSubs, user.id);
       await storage.saveWarranties(updatedLocalWars, user.id);
       this.lastPullByUser.set(user.id, Date.now());
+      this.lastErrorByUser.delete(user.id);
 
       return {
         subscriptions: updatedLocalSubs,
@@ -702,12 +923,21 @@ class SyncService {
         isOnline: true,
       };
     } catch (e) {
-      console.warn('SyncAll background notice:', e);
+      this.lastHealthyAt = 0;
+      const described = describeSyncError(e);
+      console.warn('SyncAll background notice:', described.errorCode, e);
+      this.lastErrorByUser.set(user.id, described);
       const [localSubs, localWars] = await Promise.all([
         storage.loadSubscriptions(user.id),
         storage.loadWarranties(user.id),
       ]);
-      return { subscriptions: localSubs, warranties: localWars, isOnline: false };
+      return {
+        subscriptions: localSubs,
+        warranties: localWars,
+        isOnline: false,
+        errorCode: described.errorCode,
+        errorReason: described.errorReason,
+      };
     } finally {
       this.isSyncing = false;
     }
