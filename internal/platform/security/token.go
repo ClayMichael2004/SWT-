@@ -1,11 +1,15 @@
 package security
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -180,4 +184,45 @@ func (s *SecurityManager) VerifyPassword(password, encodedHash string) error {
 		return nil
 	}
 	return ErrHashMismatch
+}
+
+func (s *SecurityManager) otpHMACKey() []byte {
+	mac := hmac.New(sha256.New, s.jwtSecret)
+	mac.Write([]byte("swt-password-reset-otp-key-v1"))
+	return mac.Sum(nil)
+}
+
+// HashOTP derives a domain-separated HMAC-SHA256 hex digest for a single-use reset OTP.
+func (s *SecurityManager) HashOTP(email, otp string) string {
+	normalizedEmail := strings.ToLower(strings.TrimSpace(email))
+	cleanOTP := strings.TrimSpace(otp)
+	mac := hmac.New(sha256.New, s.otpHMACKey())
+	mac.Write([]byte(normalizedEmail))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(cleanOTP))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyOTPHash performs constant-time HMAC verification against a stored OTP hash.
+func (s *SecurityManager) VerifyOTPHash(email, otp, expectedHex string) bool {
+	computed := s.HashOTP(email, otp)
+	return subtle.ConstantTimeCompare([]byte(computed), []byte(strings.TrimSpace(expectedHex))) == 1
+}
+
+// GenerateNumericOTP generates a cryptographically uniform numeric OTP string without modulo bias.
+func GenerateNumericOTP(digits int) (string, error) {
+	if digits <= 0 || digits > 12 {
+		digits = 6
+	}
+	ten := big.NewInt(10)
+	var b strings.Builder
+	b.Grow(digits)
+	for i := 0; i < digits; i++ {
+		n, err := rand.Int(rand.Reader, ten)
+		if err != nil {
+			return "", err
+		}
+		b.WriteByte(byte('0' + n.Int64()))
+	}
+	return b.String(), nil
 }
