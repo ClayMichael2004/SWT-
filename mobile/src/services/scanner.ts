@@ -217,7 +217,7 @@ export const scannerService = {
   // Capture photo with camera
   takePhoto: async (onProgress?: ScanProgressCallback): Promise<SmartReceiptAnalysis | null> => {
     try {
-      onProgress?.('selecting', 'Opening camera viewfinder...');
+      onProgress?.('selecting', 'Opening camera...');
       const permission = await ImagePicker.requestCameraPermissionsAsync();
       if (!permission.granted) {
         throw new Error('Camera permission is needed to scan receipts.');
@@ -233,7 +233,7 @@ export const scannerService = {
         return null;
       }
 
-      onProgress?.('preparing', 'Optimizing & saving receipt photo...');
+      onProgress?.('preparing', 'Saving receipt photo...');
       const asset = result.assets[0];
       const optimized = await optimizeImageForOcr(asset.uri);
       const persistentUri = await persistReceiptFile(
@@ -257,7 +257,7 @@ export const scannerService = {
   // Pick receipt from photo library
   pickImage: async (onProgress?: ScanProgressCallback): Promise<SmartReceiptAnalysis | null> => {
     try {
-      onProgress?.('selecting', 'Opening photo library...');
+      onProgress?.('selecting', 'Opening photos...');
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (!permission.granted) {
         throw new Error('Photo library permission is needed to choose receipt images.');
@@ -273,7 +273,7 @@ export const scannerService = {
         return null;
       }
 
-      onProgress?.('preparing', 'Optimizing & saving receipt image...');
+      onProgress?.('preparing', 'Saving receipt photo...');
       const asset = result.assets[0];
       const optimized = await optimizeImageForOcr(asset.uri);
       const persistentUri = await persistReceiptFile(
@@ -297,7 +297,7 @@ export const scannerService = {
   // Pick PDF invoice/receipt from device documents
   pickPdfDocument: async (onProgress?: ScanProgressCallback): Promise<SmartReceiptAnalysis | null> => {
     try {
-      onProgress?.('selecting', 'Opening file picker to select PDF receipt...');
+      onProgress?.('selecting', 'Opening files...');
       const result = await DocumentPicker.getDocumentAsync({
         type: ['application/pdf'],
         copyToCacheDirectory: true,
@@ -308,17 +308,17 @@ export const scannerService = {
       }
 
       const asset = result.assets[0];
-      onProgress?.('preparing', `Saving & reading ${asset.name || 'PDF document'}...`);
+      onProgress?.('preparing', `Reading ${asset.name || 'PDF'}...`);
       const persistentUri = await persistReceiptFile(asset.uri, asset.name || 'Invoice.pdf');
 
       const { bytes, base64 } = await readPdfBytesAndBase64(persistentUri, (asset as any).file);
 
       // 1. First attempt: Direct digital stream extraction (fast, 100% offline & sharp)
-      onProgress?.('parsing', 'Analyzing PDF text content and invoice data...');
+      onProgress?.('parsing', 'Checking receipt details...');
       const directText = extractTextFromPdfBytes(bytes);
 
       if (directText && directText.length > 20) {
-        onProgress?.('complete', 'PDF invoice details extracted!');
+        onProgress?.('complete', 'Receipt ready');
         const analysis = scannerService.parseReceiptText(
           persistentUri,
           directText,
@@ -330,7 +330,7 @@ export const scannerService = {
 
       // 2. Second attempt: Scanned raster PDF -> Pass to OCR with filetype=PDF
       if (base64) {
-        onProgress?.('ocr', 'Connecting to OCR engine to scan PDF document...');
+        onProgress?.('ocr', 'Reading PDF receipt...');
         return await scannerService.processReceipt(
           persistentUri,
           base64,
@@ -369,7 +369,7 @@ export const scannerService = {
       : BUILTIN_OCR_KEYS;
 
     if (base64) {
-      onProgress?.('ocr', 'Connecting to OCR engine & scanning document...');
+      onProgress?.('ocr', 'Reading receipt...');
 
       for (const key of keysToTry) {
         try {
@@ -413,14 +413,14 @@ export const scannerService = {
       }
     }
 
-    onProgress?.('parsing', 'Extracting merchant, totals, billing cycle & serial numbers...');
+    onProgress?.('parsing', 'Filling in details...');
     const result = scannerService.parseReceiptText(
       uri,
       extractedText,
       filename,
       filetype === 'PDF' ? 'pdf' : 'image'
     );
-    onProgress?.('complete', 'Document analysis complete!');
+    onProgress?.('complete', 'Done!');
     return result;
   },
 
