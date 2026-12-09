@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 func TestWarrantyService_Create(t *testing.T) {
@@ -253,15 +254,8 @@ func TestWarrantyService_Delete(t *testing.T) {
 
 	t.Run("deletes existing warranty and cleans up owned receipt", func(t *testing.T) {
 		mockRepo := &MockQuerier{
-			GetWarrantyByIDFunc: func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error) {
-				return postgres.Warranty{
-					ID:         arg.ID,
-					UserID:     arg.UserID,
-					ReceiptUrl: domain.TextToPgtype("https://storage.local/bucket/receipts/" + testUID.String() + "/file.png"),
-				}, nil
-			},
-			DeleteWarrantyFunc: func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error) {
-				return 1, nil
+			DeleteWarrantyReturningFunc: func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error) {
+				return domain.TextToPgtype("https://storage.local/bucket/receipts/" + testUID.String() + "/file.png"), nil
 			},
 		}
 
@@ -276,16 +270,9 @@ func TestWarrantyService_Delete(t *testing.T) {
 	t.Run("security: mitigates IDOR by refusing to delete another tenant's object", func(t *testing.T) {
 		victimUID := uuid.New()
 		mockRepo := &MockQuerier{
-			GetWarrantyByIDFunc: func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error) {
-				return postgres.Warranty{
-					ID:         arg.ID,
-					UserID:     arg.UserID,
-					// Attacker configured victim's receipt URL
-					ReceiptUrl: domain.TextToPgtype("https://storage.local/bucket/receipts/" + victimUID.String() + "/secret.pdf"),
-				}, nil
-			},
-			DeleteWarrantyFunc: func(ctx context.Context, arg postgres.DeleteWarrantyParams) (int64, error) {
-				return 1, nil
+			DeleteWarrantyReturningFunc: func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error) {
+				// Attacker configured victim's receipt URL
+				return domain.TextToPgtype("https://storage.local/bucket/receipts/" + victimUID.String() + "/secret.pdf"), nil
 			},
 		}
 
@@ -300,8 +287,8 @@ func TestWarrantyService_Delete(t *testing.T) {
 
 	t.Run("delete non-existent warranty returns ErrNotFound", func(t *testing.T) {
 		mockRepo := &MockQuerier{
-			GetWarrantyByIDFunc: func(ctx context.Context, arg postgres.GetWarrantyByIDParams) (postgres.Warranty, error) {
-				return postgres.Warranty{}, pgx.ErrNoRows
+			DeleteWarrantyReturningFunc: func(ctx context.Context, arg postgres.DeleteWarrantyReturningParams) (pgtype.Text, error) {
+				return pgtype.Text{}, pgx.ErrNoRows
 			},
 		}
 
