@@ -191,6 +191,35 @@ func TestAuthService_RefreshToken(t *testing.T) {
 		}
 	})
 
+	t.Run("benign concurrent retry within 10s grace window rejects request without wiping all sessions", func(t *testing.T) {
+		allTokensRevoked := false
+		mockRepo := &MockQuerier{
+			RevokeRefreshTokenIfValidFunc: func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
+				return postgres.RefreshToken{}, pgx.ErrNoRows
+			},
+			GetRefreshTokenByHashFunc: func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
+				return postgres.RefreshToken{
+					UserID:    domain.UUIDToPgtype(testUID),
+					RevokedAt: pgtype.Timestamptz{Time: time.Now().Add(-2 * time.Second), Valid: true},
+					ExpiresAt: pgtype.Timestamptz{Time: time.Now().Add(24 * time.Hour), Valid: true},
+				}, nil
+			},
+			RevokeAllUserRefreshTokensFunc: func(ctx context.Context, userID pgtype.UUID) error {
+				allTokensRevoked = true
+				return nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec)
+		_, err := svc.RefreshToken(context.Background(), "just_rotated_token")
+		if err != service.ErrInvalidRefreshToken {
+			t.Errorf("expected ErrInvalidRefreshToken, got %v", err)
+		}
+		if allTokensRevoked {
+			t.Errorf("expected concurrent retry within 10s grace window NOT to revoke all sessions")
+		}
+	})
+
 	t.Run("expired refresh token rejected", func(t *testing.T) {
 		mockRepo := &MockQuerier{
 			RevokeRefreshTokenIfValidFunc: func(ctx context.Context, tokenHash string) (postgres.RefreshToken, error) {
