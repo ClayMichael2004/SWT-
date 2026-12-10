@@ -135,6 +135,15 @@ export interface AuthUser {
   created_at?: string;
 }
 
+export interface AccountDeletionReceipt {
+  deleted: boolean;
+  deleted_at: string;
+  subscriptions_removed: boolean;
+  warranties_removed: boolean;
+  receipts_removed: number;
+  sessions_revoked: boolean;
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light';
   currency: 'USD' | 'EUR' | 'KES' | 'GBP';
