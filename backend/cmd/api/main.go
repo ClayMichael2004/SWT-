@@ -105,7 +105,7 @@ func main() {
 	txRunner := service.NewPGXTxRunner(pool)
 	mailProvider := mailer.NewMailerFromEnv()
 	secManager := security.NewSecurityManager(jwtSecret, 15*time.Minute)
-	authService := service.NewAuthService(queries, secManager).WithTxRunner(txRunner).WithMailer(mailProvider)
+	authService := service.NewAuthService(queries, secManager).WithTxRunner(txRunner).WithMailer(mailProvider).WithStorage(storageProvider)
 	subService := service.NewSubscriptionService(queries)
 	warrantyService := service.NewWarrantyService(queries, storageProvider).WithTxRunner(txRunner)
 
@@ -193,6 +193,7 @@ func main() {
 		{
 			protected.POST("/auth/logout-all", authHandler.LogoutAll)
 			protected.POST("/auth/change-password", authHandler.ChangePassword)
+			protected.DELETE("/auth/account", authHandler.DeleteAccount)
 			protected.POST("/devices/push-token", authHandler.RegisterPushToken)
 			protected.DELETE("/devices/push-token", authHandler.UnregisterPushToken)
 			subHandler.RegisterRoutes(protected)
@@ -265,12 +266,20 @@ func ensureSchemaUpgrades(ctx context.Context, pool *pgxpool.Pool) error {
 		`CREATE TABLE IF NOT EXISTS password_reset_otps (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, email VARCHAR(255) NOT NULL, otp_hash VARCHAR(64) NOT NULL, attempts INT NOT NULL DEFAULT 0, expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
 		`CREATE INDEX IF NOT EXISTS idx_password_reset_otps_active_email ON password_reset_otps(email, created_at DESC) WHERE consumed_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_password_reset_otps_expires_at ON password_reset_otps(expires_at)`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name VARCHAR(100) NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS last_name VARCHAR(100) NOT NULL DEFAULT ''`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(100) NOT NULL DEFAULT ''`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))`,
 	}
 
+	var firstErr error
 	for _, stmt := range statements {
 		if _, err := pool.Exec(upgradeCtx, stmt); err != nil {
-			return err
+			log.Printf("[DB WARN] Schema upgrade statement notice: %v", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return firstErr
 }

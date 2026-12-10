@@ -261,3 +261,11 @@ export function generateSecureSyncSecret(): string {
   const entropy = `${Date.now()}:${Math.random()}:${Math.random()}:${perfNow}`;
   return `SwtSync_${sha256(entropy)}!`;
 }
+
+// Canonical deterministic backend credential bound to normalized email + 6-digit PIN
+// so users can sign back in after uninstalling/reinstalling on any device.
+export function deriveBackendPassword(email: string, pin: string = '123456'): string {
+  const cleanEmail = email.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  const raw = `SWT_Secure_Pass_${cleanEmail}_${pin}!`;
+  return raw.length > 128 ? raw.slice(0, 128) : raw;
+}

@@ -977,12 +977,18 @@ export const notificationService = {
   },
 
   // Load in-app notifications - strictly isolated per user account
-  loadNotifications: async (userId?: string): Promise<AppNotification[]> => {
+  loadNotifications: async (
+    userId?: string,
+    options?: { skipWelcome?: boolean }
+  ): Promise<AppNotification[]> => {
     try {
       const key = userId ? `@swt_user_notifs_${userId}` : NOTIFICATIONS_STORAGE_KEY;
       const data = await AsyncStorage.getItem(key);
       if (data) {
         return JSON.parse(data);
+      }
+      if (options?.skipWelcome) {
+        return [];
       }
       const initial: AppNotification[] = [
         {
@@ -997,7 +1003,7 @@ export const notificationService = {
       await AsyncStorage.setItem(key, JSON.stringify(initial));
       return initial;
     } catch {
-      return defaultInitialNotifications;
+      return options?.skipWelcome ? [] : defaultInitialNotifications;
     }
   },
 
@@ -1058,5 +1064,13 @@ export const notificationService = {
     await AsyncStorage.removeItem(key);
     await AsyncStorage.removeItem(LEGACY_NOTIFICATIONS_STORAGE_KEY);
     return [];
+  },
+
+  clearUserNotifications: async (userId: string): Promise<void> => {
+    await AsyncStorage.multiRemove([
+      `@swt_user_notifs_${userId}`,
+      DISMISSED_MILESTONES_KEY,
+      FIRED_ELAPSED_KEY,
+    ]);
   },
 };

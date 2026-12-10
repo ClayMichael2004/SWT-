@@ -373,6 +373,32 @@ func (q *Queries) ListWarrantiesByUserPaginated(ctx context.Context, arg ListWar
 	return items, nil
 }
 
+const listWarrantyReceiptURLsByUser = `-- name: ListWarrantyReceiptURLsByUser :many
+SELECT receipt_url
+FROM warranties
+WHERE user_id = $1 AND receipt_url IS NOT NULL AND receipt_url <> ''
+`
+
+func (q *Queries) ListWarrantyReceiptURLsByUser(ctx context.Context, userID pgtype.UUID) ([]pgtype.Text, error) {
+	rows, err := q.db.Query(ctx, listWarrantyReceiptURLsByUser, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Text{}
+	for rows.Next() {
+		var receipt_url pgtype.Text
+		if err := rows.Scan(&receipt_url); err != nil {
+			return nil, err
+		}
+		items = append(items, receipt_url)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const updateWarranty = `-- name: UpdateWarranty :one
 UPDATE warranties
 SET 

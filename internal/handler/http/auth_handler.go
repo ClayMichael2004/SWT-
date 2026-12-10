@@ -2,10 +2,12 @@ package http
 
 import (
 	"errors"
+	"log"
 	"net/http"
 
 	"swt-backend/internal/domain"
 	"swt-backend/internal/handler/http/middleware"
+	"swt-backend/internal/platform/mailer"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/service"
 	"swt-backend/pkg/response"
@@ -22,9 +24,17 @@ func NewAuthHandler(authService *service.AuthService) *AuthHandler {
 }
 
 type RegisterRequest struct {
-	Email    string `json:"email" binding:"required,email,max=255"`
-	Password string `json:"password" binding:"required,min=8,max=128"`
-	Currency string `json:"currency" binding:"omitempty,len=3"`
+	Email     string `json:"email" binding:"required,email,max=255"`
+	Password  string `json:"password" binding:"required,min=8,max=128"`
+	Currency  string `json:"currency" binding:"omitempty,len=3"`
+	FirstName string `json:"first_name" binding:"omitempty,max=100"`
+	LastName  string `json:"last_name" binding:"omitempty,max=100"`
+	Username  string `json:"username" binding:"omitempty,max=100"`
+}
+
+type DeleteAccountRequest struct {
+	Password     string `json:"password" binding:"required,max=128"`
+	Confirmation string `json:"confirmation" binding:"required,max=16"`
 }
 
 type LoginRequest struct {
@@ -63,7 +73,15 @@ func (h *AuthHandler) Register(c *gin.Context) {
 		return
 	}
 
-	user, err := h.authService.Register(c.Request.Context(), req.Email, req.Password, req.Currency)
+	user, err := h.authService.RegisterWithProfile(
+		c.Request.Context(),
+		req.Email,
+		req.Password,
+		req.Currency,
+		req.FirstName,
+		req.LastName,
+		req.Username,
+	)
 	if err != nil {
 		if errors.Is(err, service.ErrUserAlreadyExists) {
 			response.ErrorJSON(c, http.StatusConflict, "USER_EXISTS", err.Error())
@@ -85,6 +103,10 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	tokens, user, err := h.authService.Login(c.Request.Context(), req.Email, req.Password)
 	if err != nil {
+		if errors.Is(err, service.ErrAccountLocked) {
+			response.ErrorJSON(c, http.StatusTooManyRequests, "ACCOUNT_LOCKED", err.Error())
+			return
+		}
 		if errors.Is(err, service.ErrInvalidCredentials) {
 			response.Unauthorized(c, "Invalid email or password")
 			return
@@ -246,6 +268,11 @@ func (h *AuthHandler) ForgotPassword(c *gin.Context) {
 			response.ErrorJSON(c, http.StatusTooManyRequests, "OTP_COOLDOWN", err.Error())
 			return
 		}
+		log.Printf("[AUTH ERROR] forgot-password failed: %v", err)
+		if errors.Is(err, mailer.ErrEmailDeliveryFailed) {
+			response.ErrorJSON(c, http.StatusBadGateway, "EMAIL_DELIVERY_FAILED", "Could not send verification email right now. Please try again shortly.")
+			return
+		}
 		response.Internal(c)
 		return
 	}
@@ -285,4 +312,39 @@ func (h *AuthHandler) ResetPassword(c *gin.Context) {
 		"user":   user,
 		"tokens": tokens,
 	})
+}
+
+func (h *AuthHandler) DeleteAccount(c *gin.Context) {
+	userID, ok := middleware.GetUserIDFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "Authentication required")
+		return
+	}
+
+	var req DeleteAccountRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
+
+	receipt, err := h.authService.DeleteAccount(c.Request.Context(), userID, req.Password, req.Confirmation)
+	if err != nil {
+		if errors.Is(err, service.ErrDeleteConfirmationRequired) {
+			response.BadRequest(c, err.Error())
+			return
+		}
+		if errors.Is(err, service.ErrInvalidCredentials) {
+			response.Unauthorized(c, "Incorrect password or PIN verification")
+			return
+		}
+		if errors.Is(err, domain.ErrNotFound) {
+			response.NotFound(c, "Account not found")
+			return
+		}
+		log.Printf("[AUTH ERROR] delete-account failed: %v", err)
+		response.Internal(c)
+		return
+	}
+
+	response.JSON(c, http.StatusOK, receipt)
 }

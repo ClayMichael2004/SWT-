@@ -37,3 +37,13 @@ WHERE user_id = $1;
 -- name: DeleteUserPushToken :exec
 DELETE FROM user_push_tokens
 WHERE user_id = $1 AND expo_push_token = $2;
+
+-- name: DeleteDispatchedNotificationsByUser :exec
+DELETE FROM dispatched_notifications dn
+WHERE EXISTS (
+    SELECT 1 FROM subscriptions s
+    WHERE s.user_id = $1 AND dn.dedup_key LIKE 'sub:' || s.id::text || ':%'
+) OR EXISTS (
+    SELECT 1 FROM warranties w
+    WHERE w.user_id = $1 AND dn.dedup_key LIKE 'war:' || w.id::text || ':%'
+);

@@ -66,14 +66,13 @@ import {
   toMonthlyCost,
   toYearlyCost,
 } from './src/services/financeMath';
-import { syncService } from './src/services/syncService';
+import { getBackendSecret, syncService } from './src/services/syncService';
 import {
   AUTO_LOCK_OPTIONS,
   formatAutoLockLabel,
   shouldLockForInactivity,
 } from './src/services/sessionLock';
 import { injectGlobalScrollbarHiding, noScrollbarProps } from './src/utils/scrollStyles';
-import { generateSecureSyncSecret } from './src/utils/crypto';
 
 // Single source of truth for zero-scrollbar configuration
 const noScrollProps = noScrollbarProps;
@@ -176,6 +175,14 @@ function MainApp() {
   const [regPin, setRegPin] = useState('');
   const [regConfirmPin, setRegConfirmPin] = useState('');
   const [regError, setRegError] = useState('');
+  const [regDuplicateEmail, setRegDuplicateEmail] = useState('');
+
+  // Account Deletion Modal State
+  const [deleteAccountModalVisible, setDeleteAccountModalVisible] = useState(false);
+  const [deletePin, setDeletePin] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
+  const [deleteAccountError, setDeleteAccountError] = useState('');
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
 
   // Main App Navigation & Theme
   const [activeTab, setActiveTab] = useState<'Home' | 'Subscriptions' | 'Warranties' | 'Insights'>('Home');
@@ -431,6 +438,7 @@ function MainApp() {
       return;
     }
     if (authUser && (await storage.verifyUserPinSecure(authUser, lockPin))) {
+      const unlockedPin = lockPin;
       await storage.saveLastActiveAt(Date.now());
       setIsAppLocked(false);
       setShowLockPinInput(false);
@@ -440,6 +448,7 @@ function MainApp() {
       setLockoutUntil(0);
       setLockoutRemainingSec(0);
       showToast('Unlocked');
+      syncService.migrateLegacySyncSecretIfNeeded(authUser, unlockedPin).catch(() => {});
     } else {
       const nextAttempts = lockFailedAttempts + 1;
       setLockFailedAttempts(nextAttempts);
@@ -585,6 +594,17 @@ function MainApp() {
         setWarranties([]);
         setNotifications([]);
         setScheduledAlarmsCount(await notificationService.getAllScheduledCount());
+        const existingLocalUsers = await storage.loadRegisteredUsers();
+        if (existingLocalUsers.length > 0) {
+          const lastId = await storage.loadLastSignedInUserId();
+          const preferredUser =
+            (lastId ? existingLocalUsers.find((u) => u.id === lastId) : undefined) ||
+            existingLocalUsers[0];
+          if (preferredUser?.email) {
+            setLoginIdentifier(preferredUser.email);
+          }
+          setAuthScreen('login');
+        }
       }
     } catch (e) {
       console.warn('Initialization notice:', e);
@@ -995,7 +1015,7 @@ function MainApp() {
   // AUTHENTICATION LOGIC
   // ==========================================
 
-  // Sign In with PIN
+  // Sign In with PIN (supports both on-device cache AND fresh-install cloud recovery)
   const handlePinSignIn = async () => {
     setLoginError('');
     if (!loginPin || loginPin.length !== 6) {
@@ -1007,6 +1027,7 @@ function MainApp() {
     try {
       const users = await storage.loadRegisteredUsers();
       let matchedUser: AuthUser | undefined;
+      const enteredPin = loginPin;
 
       if (loginIdentifier.trim()) {
         const idLower = loginIdentifier.trim().toLowerCase();
@@ -1014,14 +1035,14 @@ function MainApp() {
           const matchesIdentity =
             u.email.toLowerCase() === idLower ||
             (u.username && u.username.toLowerCase() === idLower);
-          if (matchesIdentity && (await storage.verifyUserPinSecure(u, loginPin))) {
+          if (matchesIdentity && (await storage.verifyUserPinSecure(u, enteredPin))) {
             matchedUser = u;
             break;
           }
         }
       } else {
         for (const u of users) {
-          if (await storage.verifyUserPinSecure(u, loginPin)) {
+          if (await storage.verifyUserPinSecure(u, enteredPin)) {
             matchedUser = u;
             break;
           }
@@ -1040,10 +1061,11 @@ function MainApp() {
         await storage.saveAuth(matchedUser, null);
         await storage.saveLastActiveAt(Date.now());
 
-        // Load isolated user records
         const userSubs = await storage.loadSubscriptions(matchedUser.id);
         const userWars = await storage.loadWarranties(matchedUser.id);
-        const userNotifs = await notificationService.loadNotifications(matchedUser.id);
+        const userNotifs = await notificationService.loadNotifications(matchedUser.id, {
+          skipWelcome: userSubs.length > 0 || userWars.length > 0,
+        });
         setSubscriptions(userSubs);
         setWarranties(userWars);
         setNotifications(userNotifs);
@@ -1062,8 +1084,9 @@ function MainApp() {
         );
         setScheduledAlarmsCount(armed);
 
-        // Seamless background sync with PostgreSQL if internet is available
-        syncService.syncAll(matchedUser, loginPin).then(async (res) => {
+        syncService.migrateLegacySyncSecretIfNeeded(matchedUser, enteredPin).catch(() => {});
+
+        syncService.syncAll(matchedUser, enteredPin).then(async (res) => {
           if (res.isOnline) {
             setSubscriptions(res.subscriptions);
             setWarranties(res.warranties);
@@ -1073,7 +1096,7 @@ function MainApp() {
               res.subscriptions,
               res.warranties,
               settings,
-              matchedUser.id
+              matchedUser!.id
             );
             setScheduledAlarmsCount(syncedCount);
           } else if (res.errorReason) {
@@ -1081,11 +1104,85 @@ function MainApp() {
             setCloudSyncNote(res.errorReason);
           }
         }).catch(() => {});
-      } else {
-        setLoginError('Incorrect PIN or user not found. Please try again.');
+        return;
       }
-    } catch {
-      setLoginError('Sign in failed. Please check your credentials.');
+
+      // No local match (e.g. fresh reinstall or new phone): authenticate directly with cloud API
+      const trimmedEmail = loginIdentifier.trim().toLowerCase();
+      if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedEmail)) {
+        setLoginError('Enter your account email and 6-digit PIN to sign in.');
+        return;
+      }
+
+      const cloudPass = getBackendSecret(trimmedEmail, enteredPin);
+      const loginRes = await api.login(trimmedEmail, cloudPass);
+
+      const recoveredUser = await storage.upsertRecoveredUser({
+        id: loginRes.user.id,
+        email: trimmedEmail,
+        pin: enteredPin,
+        currency: loginRes.user.currency || 'USD',
+        syncSecret: cloudPass,
+        firstName: loginRes.user.firstName,
+        lastName: loginRes.user.lastName,
+        username: loginRes.user.username,
+      });
+      await storage.saveAuth(recoveredUser, loginRes.tokens);
+      await storage.saveLastActiveAt(Date.now());
+
+      setAuthUser(recoveredUser);
+      setIsAuthenticated(true);
+      setIsAppLocked(false);
+      setCloudSyncStatus('syncing');
+      setCloudSyncNote('');
+
+      const syncRes = await syncService.syncAll(recoveredUser, enteredPin);
+      const hasItems = syncRes.subscriptions.length > 0 || syncRes.warranties.length > 0;
+      const recoveredNotifs = await notificationService.loadNotifications(recoveredUser.id, {
+        skipWelcome: hasItems,
+      });
+      setSubscriptions(syncRes.subscriptions);
+      setWarranties(syncRes.warranties);
+      setNotifications(recoveredNotifs);
+      setHasPendingSync(await syncService.hasPendingTasks(recoveredUser.id));
+
+      const perm = await notificationService.initializeNotifications();
+      setNotifPermission(perm);
+      const armed = await notificationService.syncAllScheduledReminders(
+        syncRes.subscriptions,
+        syncRes.warranties,
+        settings,
+        recoveredUser.id
+      );
+      setScheduledAlarmsCount(armed);
+
+      if (syncRes.isOnline) {
+        setCloudSyncStatus('synced');
+        setCloudSyncNote('');
+      } else {
+        setCloudSyncStatus('device');
+        setCloudSyncNote(syncRes.errorReason || '');
+      }
+
+      setLoginPin('');
+      setLoginIdentifier('');
+      showToast(`Welcome back, ${recoveredUser.firstName}!`);
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          setLoginError(
+            "Incorrect email or PIN. If this account was created before this update, tap 'Reset via Email' below to reconnect."
+          );
+        } else if (err.status === 429) {
+          setLoginError(err.message || 'Too many failed attempts. Wait a few minutes or reset via email.');
+        } else if (err.code === 'CLOUD_NOT_CONFIGURED') {
+          setLoginError('Cloud server URL is not set in this build.');
+        } else {
+          setLoginError(err.message || 'Sign in failed. Please check your details.');
+        }
+      } else {
+        setLoginError('Could not reach the server. Check your internet connection to restore your account.');
+      }
     } finally {
       setIsLoggingIn(false);
     }
@@ -1183,9 +1280,10 @@ function MainApp() {
     }
   };
 
-  // Registration
+  // Registration (verifies email uniqueness with cloud API BEFORE creating local session)
   const handleRegister = async () => {
     setRegError('');
+    setRegDuplicateEmail('');
     const trimmedEmail = regEmail.trim().toLowerCase();
     if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmedEmail)) {
       setRegError('Please enter a valid email address.');
@@ -1195,7 +1293,8 @@ function MainApp() {
       setRegError('Please enter your full name.');
       return;
     }
-    if (!regUsername.trim()) {
+    const cleanUsername = regUsername.trim().toLowerCase();
+    if (!cleanUsername) {
       setRegError('Please choose a username.');
       return;
     }
@@ -1210,98 +1309,99 @@ function MainApp() {
 
     setIsRegistering(true);
     try {
-      const nameParts = regFullName.trim().split(' ');
+      const existingUsers = await storage.loadRegisteredUsers();
+      const duplicateLocalEmail = existingUsers.find(
+        (u) => u.email.toLowerCase() === trimmedEmail
+      );
+      if (duplicateLocalEmail) {
+        setRegError('An account with this email already exists on this phone. Log in instead.');
+        setRegDuplicateEmail(trimmedEmail);
+        return;
+      }
+      const duplicateLocalUsername = existingUsers.find(
+        (u) => u.username && u.username.toLowerCase() === cleanUsername
+      );
+      if (duplicateLocalUsername) {
+        setRegError('That username is already taken on this phone.');
+        return;
+      }
+
+      const nameParts = regFullName.trim().split(/\s+/);
       const firstName = nameParts[0] || 'User';
       const lastName = nameParts.slice(1).join(' ') || '';
+      const targetCurrency = settings.currency || 'USD';
+      const cloudPassword = getBackendSecret(trimmedEmail, regPin);
 
-      // Clear prior account in-memory state and tokens before switching user context
-      api.setAuthToken(null);
-      api.setRefreshToken(null);
+      // Register in cloud first so duplicate emails are strictly rejected before any local account creation
+      const cloudUser = await api.register(trimmedEmail, cloudPassword, targetCurrency, {
+        first_name: firstName,
+        last_name: lastName,
+        username: cleanUsername,
+      });
+      const loginRes = await api.login(trimmedEmail, cloudPassword);
+
       setSubscriptions([]);
       setWarranties([]);
       setNotifications([]);
-      setCloudSyncStatus('syncing');
+      setCloudSyncStatus('synced');
       setCloudSyncNote('');
 
-      const created = await storage.registerUser({
-        email: trimmedEmail,
-        firstName,
-        lastName,
-        username: regUsername.trim().toLowerCase(),
-        pin: regPin,
-        currency: 'USD',
-      });
+      const created = await storage.registerUser(
+        {
+          email: trimmedEmail,
+          firstName,
+          lastName,
+          username: cleanUsername,
+          pin: regPin,
+          currency: cloudUser.currency || targetCurrency,
+        },
+        {
+          id: cloudUser.id || loginRes.user?.id,
+          syncSecret: cloudPassword,
+        }
+      );
 
+      await storage.saveAuth(created, loginRes.tokens);
       setAuthUser(created);
       setIsAuthenticated(true);
       setIsAppLocked(false);
       await storage.saveLastActiveAt(Date.now());
 
-      // Load isolated records for the newly registered user (starts clean & private)
-      const userSubs = await storage.loadSubscriptions(created.id);
-      const userWars = await storage.loadWarranties(created.id);
-      const userNotifs = await notificationService.loadNotifications(created.id);
+      const [userSubs, userWars, userNotifs] = await Promise.all([
+        storage.loadSubscriptions(created.id),
+        storage.loadWarranties(created.id),
+        notificationService.loadNotifications(created.id),
+      ]);
       setSubscriptions(userSubs);
       setWarranties(userWars);
       setNotifications(userNotifs);
+      setHasPendingSync(false);
 
       setRegEmail('');
       setRegFullName('');
       setRegUsername('');
       setRegPin('');
       setRegConfirmPin('');
+      setRegDuplicateEmail('');
 
       showToast(`Account created! Welcome, ${firstName}.`);
 
       const perm = await notificationService.initializeNotifications();
       setNotifPermission(perm);
       setScheduledAlarmsCount(0);
-
-      // Register & sync directly with Go backend (passes isNewUser so it registers cleanly first)
-      syncService
-        .syncAll(created, regPin, { isNewUser: true })
-        .then(async (res) => {
-          setHasPendingSync(await syncService.hasPendingTasks(created.id));
-          if (res.isOnline) {
-            setSubscriptions(res.subscriptions);
-            setWarranties(res.warranties);
-            setCloudSyncStatus('synced');
-            setCloudSyncNote('');
-          } else {
-            setCloudSyncStatus('device');
-            setCloudSyncNote(res.errorReason || 'Saved on phone — will sync automatically.');
-            if (res.errorCode === 'ACCOUNT_EXISTS_RESET_NEEDED') {
-              showDialog({
-                title: 'Email Already Registered',
-                message: 'This email is already saved in the cloud from an earlier install. Reset via email code to reconnect your items.',
-                tone: 'warning',
-                icon: 'lock',
-                actions: [
-                  { label: 'Later', variant: 'secondary' },
-                  {
-                    label: 'Reset via Email',
-                    variant: 'primary',
-                    onPress: async () => {
-                      const recoveryEmail = created.email;
-                      await handleSignOut();
-                      setAuthScreen('login');
-                      setLoginIdentifier(recoveryEmail);
-                      setResetEmail(recoveryEmail);
-                      setResetStep('email');
-                      setResetPinError('');
-                      setResetPinModalVisible(true);
-                    },
-                  },
-                ],
-              });
-            }
-          }
-        })
-        .catch(() => {
-          setCloudSyncStatus('device');
-        });
     } catch (e: any) {
-      setRegError(e.message || 'Registration could not be completed.');
+      if (e instanceof ApiError) {
+        if (e.status === 409 || e.code === 'USER_EXISTS') {
+          setRegError('An account with this email already exists. Log in instead to restore your items.');
+          setRegDuplicateEmail(trimmedEmail);
+        } else if (e.code === 'CLOUD_NOT_CONFIGURED') {
+          setRegError('Cloud server URL is not set in this build.');
+        } else {
+          setRegError(e.message || 'Registration could not be completed.');
+        }
+      } else {
+        setRegError('Internet connection is required to verify your email and create your account.');
+      }
     } finally {
       setIsRegistering(false);
     }
@@ -1328,6 +1428,7 @@ function MainApp() {
   }, []);
 
   const handleSignOut = async () => {
+    const signedOutEmail = authUser?.email || '';
     const currentAuth = await storage.loadAuth();
     if (currentAuth.tokens?.refresh_token) {
       await api.logout(currentAuth.tokens.refresh_token).catch(() => {});
@@ -1351,9 +1452,103 @@ function MainApp() {
     setWarranties([]);
     setNotifications([]);
     setScheduledAlarmsCount(0);
-    setAuthScreen('landing');
+    setLoginIdentifier(signedOutEmail);
+    setAuthScreen('login');
     setActiveModal(null);
     showToast('Signed out');
+  };
+
+  // Permanent GDPR/CCPAAccount Deletion (erases cloud account, S3 receipts, tokens, and local vault)
+  const handleDeleteAccount = async () => {
+    setDeleteAccountError('');
+    if (!authUser) return;
+    if (!deletePin || deletePin.length !== 6 || !/^\d{6}$/.test(deletePin)) {
+      setDeleteAccountError('Enter your 6-digit PIN to authorize deletion.');
+      return;
+    }
+    if (deleteConfirmText.trim().toUpperCase() !== 'DELETE') {
+      setDeleteAccountError('Type DELETE to confirm permanent account deletion.');
+      return;
+    }
+
+    setIsDeletingAccount(true);
+    try {
+      const pinValid = await storage.verifyUserPinSecure(authUser, deletePin);
+      if (!pinValid) {
+        setDeleteAccountError('Incorrect 6-digit PIN.');
+        return;
+      }
+
+      const hasSession = await syncService.ensureBackendSession(authUser, deletePin);
+      if (!hasSession) {
+        setDeleteAccountError(
+          'Internet connection is required to permanently delete your cloud account and data.'
+        );
+        return;
+      }
+
+      const canonicalSecret = getBackendSecret(authUser.email, deletePin);
+      const storedSecret = (await storage.getUserSyncSecret(authUser.id)) || canonicalSecret;
+
+      let receipt;
+      try {
+        receipt = await api.deleteAccount(storedSecret, 'DELETE');
+      } catch (err: any) {
+        if (err instanceof ApiError && err.status === 401 && storedSecret !== canonicalSecret) {
+          receipt = await api.deleteAccount(canonicalSecret, 'DELETE');
+        } else {
+          throw err;
+        }
+      }
+
+      if (!receipt?.deleted) {
+        setDeleteAccountError('Could not confirm account deletion. Please try again.');
+        return;
+      }
+
+      for (const war of warranties) {
+        if (war.receiptUrl) {
+          await scannerService.deletePersistedReceipt(war.receiptUrl).catch(() => {});
+        }
+      }
+      await notificationService.cancelAllUserReminders();
+      await notificationService.clearUserNotifications(authUser.id);
+      await storage.deleteLocalUser(authUser.id);
+
+      api.setAuthToken(null);
+      api.setRefreshToken(null);
+      setDeleteAccountModalVisible(false);
+      setDeletePin('');
+      setDeleteConfirmText('');
+      setDeleteAccountError('');
+      setActiveModal(null);
+      setIsAuthenticated(false);
+      setIsAppLocked(false);
+      setShowLockPinInput(false);
+      setHasPendingSync(false);
+      setCloudSyncStatus('idle');
+      setCloudSyncNote('');
+      setAuthUser(null);
+      setSubscriptions([]);
+      setWarranties([]);
+      setNotifications([]);
+      setScheduledAlarmsCount(0);
+
+      const remainingUsers = await storage.loadRegisteredUsers();
+      setLoginIdentifier(remainingUsers[0]?.email || '');
+      setAuthScreen(remainingUsers.length > 0 ? 'login' : 'landing');
+      showToast('Account and all data permanently deleted');
+    } catch (err: any) {
+      if (err instanceof ApiError) {
+        setDeleteAccountError(err.message || 'Could not delete account right now.');
+      } else {
+        setDeleteAccountError(
+          'Internet connection is required to permanently delete your cloud account and data.'
+        );
+      }
+    } finally {
+      setIsDeletingAccount(false);
+    }
   };
 
   // Pull-to-refresh handler for authenticated screen
@@ -1664,14 +1859,18 @@ function MainApp() {
 
     setIsResettingPin(true);
     try {
-      const newSyncSecret = generateSecureSyncSecret();
-      const res = await api.resetPasswordWithOtp(cleanEmail, cleanOtp, newSyncSecret);
+      const canonicalSecret = getBackendSecret(cleanEmail, resetNewPin);
+      const res = await api.resetPasswordWithOtp(cleanEmail, cleanOtp, canonicalSecret);
 
       const recoveredUser = await storage.upsertRecoveredUser({
+        id: res.user?.id,
         email: cleanEmail,
         pin: resetNewPin,
         currency: res.user?.currency || 'USD',
-        syncSecret: newSyncSecret,
+        syncSecret: canonicalSecret,
+        firstName: res.user?.firstName,
+        lastName: res.user?.lastName,
+        username: res.user?.username,
       });
       await storage.saveAuth(recoveredUser, res.tokens);
 
@@ -1683,7 +1882,7 @@ function MainApp() {
       const [localSubs, localWars, localNotifs] = await Promise.all([
         storage.loadSubscriptions(recoveredUser.id),
         storage.loadWarranties(recoveredUser.id),
-        notificationService.loadNotifications(recoveredUser.id),
+        notificationService.loadNotifications(recoveredUser.id, { skipWelcome: true }),
       ]);
       setSubscriptions(localSubs);
       setWarranties(localWars);
@@ -1703,7 +1902,7 @@ function MainApp() {
       setNotifPermission(perm);
 
       syncService
-        .syncAll(recoveredUser)
+        .syncAll(recoveredUser, resetNewPin)
         .then(async (syncRes) => {
           if (syncRes.isOnline) {
             setSubscriptions(syncRes.subscriptions);
@@ -1748,11 +1947,29 @@ function MainApp() {
 
     setIsResettingPin(true);
     try {
-      const updated = await storage.updateUserPin(resetPinUser.id, resetNewPin);
+      const targetUser = resetPinUser;
+      const oldSecret = await storage.getUserSyncSecret(targetUser.id);
+      const canonicalSecret = getBackendSecret(targetUser.email, resetNewPin);
+
+      const updated = await storage.updateUserPin(targetUser.id, resetNewPin);
       if (!updated) {
         setResetPinError('Could not update PIN. Please try again.');
         return;
       }
+
+      if (oldSecret && oldSecret !== canonicalSecret) {
+        try {
+          const hasSession = await syncService.ensureBackendSession(updated);
+          if (hasSession) {
+            await api.changePassword(oldSecret, canonicalSecret);
+            await storage.setUserSyncSecret(targetUser.id, canonicalSecret);
+            await storage.saveAuth(updated, null);
+          }
+        } catch {
+          // non-fatal when offline; next PIN sign-in or lock unlock retries migration
+        }
+      }
+
       setResetPinModalVisible(false);
       setResetPinUser(null);
       setResetNewPin('');
@@ -2669,6 +2886,29 @@ function MainApp() {
           {regError ? (
             <View style={styles.neumorphicErrorBox}>
               <Text style={styles.neumorphicErrorText}>{regError}</Text>
+              {regDuplicateEmail ? (
+                <TouchableOpacity
+                  style={{
+                    marginTop: 10,
+                    backgroundColor: '#151922',
+                    borderRadius: 16,
+                    paddingVertical: 9,
+                    paddingHorizontal: 14,
+                    alignSelf: 'center',
+                  }}
+                  onPress={() => {
+                    setLoginIdentifier(regDuplicateEmail);
+                    setRegError('');
+                    setRegDuplicateEmail('');
+                    setAuthScreen('login');
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <Text style={{ color: '#FFFFFF', fontSize: 12, fontWeight: '700' }}>
+                    Log in with this email
+                  </Text>
+                </TouchableOpacity>
+              ) : null}
             </View>
           ) : null}
 
@@ -5113,6 +5353,28 @@ function MainApp() {
                     <Text style={[styles.settingRowTitle, { color: '#ef4444' }]}>Sign out</Text>
                   </View>
                 </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.settingRow, { borderTopWidth: 1, borderTopColor: theme.line }]}
+                  onPress={() => {
+                    setDeletePin('');
+                    setDeleteConfirmText('');
+                    setDeleteAccountError('');
+                    setActiveModal(null);
+                    setDeleteAccountModalVisible(true);
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                    <Icon name="trash" size={18} color="#ef4444" />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.settingRowTitle, { color: '#ef4444' }]}>Delete account</Text>
+                      <Text style={[styles.settingRowSub, { color: theme.text2 }]}>
+                        Permanently erase account and cloud data
+                      </Text>
+                    </View>
+                  </View>
+                  <Icon name="chevron" size={16} color={theme.text3} />
+                </TouchableOpacity>
               </View>
 
               <Text style={[styles.privacyFooter, { color: theme.text3 }]}>
@@ -5279,6 +5541,129 @@ function MainApp() {
             </View>
           </View>
         </View>
+      </RNModal>
+
+      {/* ========================================================================= */}
+      {/* MODAL 7: PERMANENT ACCOUNT DELETION (GDPR / App Store / Play Data Erasure) */}
+      {/* ========================================================================= */}
+      <RNModal
+        visible={deleteAccountModalVisible}
+        animationType="fade"
+        transparent
+        statusBarTranslucent
+        onRequestClose={() => {
+          if (!isDeletingAccount) setDeleteAccountModalVisible(false);
+        }}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.alertDialogOverlay}
+        >
+          <TouchableOpacity
+            style={StyleSheet.absoluteFill}
+            activeOpacity={1}
+            onPress={() => {
+              if (!isDeletingAccount) setDeleteAccountModalVisible(false);
+            }}
+          />
+          <View style={[styles.alertDialogCard, { backgroundColor: theme.surface, borderColor: theme.line }]}>
+            <TouchableOpacity
+              style={[styles.dialogCloseCornerBtn, { backgroundColor: theme.surface2 }]}
+              onPress={() => {
+                if (!isDeletingAccount) setDeleteAccountModalVisible(false);
+              }}
+              activeOpacity={0.7}
+            >
+              <Icon name="x" size={16} color={theme.text2} />
+            </TouchableOpacity>
+
+            <View style={[styles.alertDialogIconWrap, { backgroundColor: 'rgba(239,68,68,0.14)' }]}>
+              <Icon name="trash" size={24} color="#ef4444" />
+            </View>
+
+            <Text style={[styles.alertDialogTitle, { color: theme.text }]}>
+              Delete account permanently?
+            </Text>
+            <Text style={[styles.alertDialogBody, { color: theme.text2 }]}>
+              This immediately and irreversibly erases your profile, all subscriptions, warranties, uploaded receipts, reminder schedules, and active sessions from this phone and our cloud servers.
+            </Text>
+
+            <TouchableOpacity
+              style={[styles.secondaryBtn, { backgroundColor: theme.surface2, borderColor: theme.line, width: '100%', marginTop: 12 }]}
+              onPress={handleExportBackup}
+              disabled={isDeletingAccount}
+            >
+              <Text style={[styles.secondaryBtnText, { color: theme.text }]}>Export backup first</Text>
+            </TouchableOpacity>
+
+            {deleteAccountError ? (
+              <View style={[styles.lockErrorBox, { marginTop: 12 }]}>
+                <Text style={styles.lockErrorText}>{deleteAccountError}</Text>
+              </View>
+            ) : null}
+
+            <TextInput
+              style={[styles.formInput, { width: '100%', marginTop: 12, backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
+              placeholder="Enter 6-digit PIN"
+              placeholderTextColor={theme.text3}
+              keyboardType="number-pad"
+              maxLength={6}
+              secureTextEntry
+              value={deletePin}
+              editable={!isDeletingAccount}
+              onChangeText={(t) => {
+                setDeletePin(t.replace(/[^0-9]/g, ''));
+                if (deleteAccountError) setDeleteAccountError('');
+              }}
+            />
+
+            <TextInput
+              style={[styles.formInput, { width: '100%', marginTop: 10, backgroundColor: theme.surface2, color: theme.text, borderColor: theme.line }]}
+              placeholder="Type DELETE to confirm"
+              placeholderTextColor={theme.text3}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              maxLength={12}
+              value={deleteConfirmText}
+              editable={!isDeletingAccount}
+              onChangeText={(t) => {
+                setDeleteConfirmText(t);
+                if (deleteAccountError) setDeleteAccountError('');
+              }}
+            />
+
+            <View style={{ width: '100%', gap: 8, marginTop: 14 }}>
+              <TouchableOpacity
+                style={[
+                  styles.primaryBtn,
+                  { backgroundColor: '#ef4444' },
+                  (deletePin.length !== 6 ||
+                    deleteConfirmText.trim().toUpperCase() !== 'DELETE' ||
+                    isDeletingAccount) && { opacity: 0.55 },
+                ]}
+                onPress={handleDeleteAccount}
+                disabled={isDeletingAccount}
+              >
+                {isDeletingAccount ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <ActivityIndicator size="small" color="#FFFFFF" />
+                    <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>Deleting Account...</Text>
+                  </View>
+                ) : (
+                  <Text style={[styles.primaryBtnText, { color: '#FFFFFF' }]}>Delete Account Permanently</Text>
+                )}
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.secondaryBtn, { backgroundColor: theme.surface2, borderColor: theme.line }]}
+                onPress={() => setDeleteAccountModalVisible(false)}
+                disabled={isDeletingAccount}
+              >
+                <Text style={[styles.secondaryBtnText, { color: theme.text }]}>Cancel</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
       </RNModal>
 
       <AppDialogModal

@@ -112,38 +112,70 @@ const createUser = `-- name: CreateUser :one
 INSERT INTO users (
     email,
     password_hash,
-    currency
+    currency,
+    first_name,
+    last_name,
+    username
 ) VALUES (
-    $1, $2, $3
+    $1, $2, $3, $4, $5, $6
 )
-RETURNING id, email, currency, created_at, updated_at
+RETURNING id, email, currency, first_name, last_name, username, created_at, updated_at
 `
 
 type CreateUserParams struct {
 	Email        string `json:"email"`
 	PasswordHash string `json:"password_hash"`
 	Currency     string `json:"currency"`
+	FirstName    string `json:"first_name"`
+	LastName     string `json:"last_name"`
+	Username     string `json:"username"`
 }
 
 type CreateUserRow struct {
 	ID        pgtype.UUID        `json:"id"`
 	Email     string             `json:"email"`
 	Currency  string             `json:"currency"`
+	FirstName string             `json:"first_name"`
+	LastName  string             `json:"last_name"`
+	Username  string             `json:"username"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error) {
-	row := q.db.QueryRow(ctx, createUser, arg.Email, arg.PasswordHash, arg.Currency)
+	row := q.db.QueryRow(ctx, createUser,
+		arg.Email,
+		arg.PasswordHash,
+		arg.Currency,
+		arg.FirstName,
+		arg.LastName,
+		arg.Username,
+	)
 	var i CreateUserRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
 		&i.Currency,
+		&i.FirstName,
+		&i.LastName,
+		&i.Username,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const deleteUserByID = `-- name: DeleteUserByID :execrows
+DELETE FROM users
+WHERE id = $1
+`
+
+func (q *Queries) DeleteUserByID(ctx context.Context, id pgtype.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteUserByID, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getLatestActivePasswordResetOTPByEmail = `-- name: GetLatestActivePasswordResetOTPByEmail :one
@@ -192,19 +224,34 @@ func (q *Queries) GetRefreshTokenByHash(ctx context.Context, tokenHash string) (
 }
 
 const getUserAuthByID = `-- name: GetUserAuthByID :one
-SELECT id, email, password_hash, currency, created_at, updated_at
+SELECT id, email, password_hash, currency, first_name, last_name, username, created_at, updated_at
 FROM users
 WHERE id = $1
 `
 
-func (q *Queries) GetUserAuthByID(ctx context.Context, id pgtype.UUID) (User, error) {
+type GetUserAuthByIDRow struct {
+	ID           pgtype.UUID        `json:"id"`
+	Email        string             `json:"email"`
+	PasswordHash string             `json:"password_hash"`
+	Currency     string             `json:"currency"`
+	FirstName    string             `json:"first_name"`
+	LastName     string             `json:"last_name"`
+	Username     string             `json:"username"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetUserAuthByID(ctx context.Context, id pgtype.UUID) (GetUserAuthByIDRow, error) {
 	row := q.db.QueryRow(ctx, getUserAuthByID, id)
-	var i User
+	var i GetUserAuthByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
 		&i.PasswordHash,
 		&i.Currency,
+		&i.FirstName,
+		&i.LastName,
+		&i.Username,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -212,19 +259,34 @@ func (q *Queries) GetUserAuthByID(ctx context.Context, id pgtype.UUID) (User, er
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, email, password_hash, currency, created_at, updated_at
+SELECT id, email, password_hash, currency, first_name, last_name, username, created_at, updated_at
 FROM users
-WHERE email = $1
+WHERE LOWER(email) = LOWER($1)
 `
 
-func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error) {
-	row := q.db.QueryRow(ctx, getUserByEmail, email)
-	var i User
+type GetUserByEmailRow struct {
+	ID           pgtype.UUID        `json:"id"`
+	Email        string             `json:"email"`
+	PasswordHash string             `json:"password_hash"`
+	Currency     string             `json:"currency"`
+	FirstName    string             `json:"first_name"`
+	LastName     string             `json:"last_name"`
+	Username     string             `json:"username"`
+	CreatedAt    pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetUserByEmail(ctx context.Context, lower string) (GetUserByEmailRow, error) {
+	row := q.db.QueryRow(ctx, getUserByEmail, lower)
+	var i GetUserByEmailRow
 	err := row.Scan(
 		&i.ID,
 		&i.Email,
 		&i.PasswordHash,
 		&i.Currency,
+		&i.FirstName,
+		&i.LastName,
+		&i.Username,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)
@@ -232,7 +294,7 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, email, currency, created_at, updated_at
+SELECT id, email, currency, first_name, last_name, username, created_at, updated_at
 FROM users
 WHERE id = $1
 `
@@ -241,6 +303,9 @@ type GetUserByIDRow struct {
 	ID        pgtype.UUID        `json:"id"`
 	Email     string             `json:"email"`
 	Currency  string             `json:"currency"`
+	FirstName string             `json:"first_name"`
+	LastName  string             `json:"last_name"`
+	Username  string             `json:"username"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt pgtype.Timestamptz `json:"updated_at"`
 }
@@ -252,6 +317,9 @@ func (q *Queries) GetUserByID(ctx context.Context, id pgtype.UUID) (GetUserByIDR
 		&i.ID,
 		&i.Email,
 		&i.Currency,
+		&i.FirstName,
+		&i.LastName,
+		&i.Username,
 		&i.CreatedAt,
 		&i.UpdatedAt,
 	)

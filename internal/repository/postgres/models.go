@@ -57,6 +57,9 @@ type User struct {
 	Currency     string             `json:"currency"`
 	CreatedAt    pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt    pgtype.Timestamptz `json:"updated_at"`
+	FirstName    string             `json:"first_name"`
+	LastName     string             `json:"last_name"`
+	Username     string             `json:"username"`
 }
 
 type UserPushToken struct {

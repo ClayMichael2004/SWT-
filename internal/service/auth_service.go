@@ -5,13 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"log"
 	"net/mail"
 	"strings"
+	"sync"
 	"time"
 
 	"swt-backend/internal/domain"
 	"swt-backend/internal/platform/mailer"
 	"swt-backend/internal/platform/security"
+	"swt-backend/internal/platform/storage"
 	"swt-backend/internal/repository/postgres"
 
 	"github.com/google/uuid"
@@ -21,27 +25,45 @@ import (
 )
 
 var (
-	ErrUserAlreadyExists      = errors.New("user with this email already exists")
-	ErrInvalidCredentials     = errors.New("invalid email or password")
-	ErrInvalidRefreshToken    = errors.New("invalid or expired refresh token")
-	ErrInvalidOrExpiredOTP    = errors.New("invalid or expired verification code")
-	ErrOTPTooManyAttempts     = errors.New("too many invalid code attempts; please request a new code")
-	ErrOTPResendCooldown      = errors.New("please wait a moment before requesting another code")
-	ErrEmailServiceUnavailable = errors.New("email verification service is not configured")
+	ErrUserAlreadyExists          = errors.New("user with this email already exists")
+	ErrInvalidCredentials         = errors.New("invalid email or password")
+	ErrInvalidRefreshToken        = errors.New("invalid or expired refresh token")
+	ErrInvalidOrExpiredOTP        = errors.New("invalid or expired verification code")
+	ErrOTPTooManyAttempts         = errors.New("too many invalid code attempts; please request a new code")
+	ErrOTPResendCooldown          = errors.New("please wait a moment before requesting another code")
+	ErrEmailServiceUnavailable    = errors.New("email verification service is not configured")
+	ErrAccountLocked              = errors.New("too many failed login attempts; please try again in 15 minutes or reset via email")
+	ErrDeleteConfirmationRequired = errors.New("type DELETE to confirm permanent account deletion")
 )
 
+const (
+	maxLoginFailuresBeforeLockout = 5
+	loginLockoutDuration          = 15 * time.Minute
+	maxLoginTrackEntries          = 5000
+)
+
+type loginAttemptState struct {
+	count       int
+	lockedUntil time.Time
+	lastSeen    time.Time
+}
+
 type AuthService struct {
-	repo       postgres.Querier
-	txRunner   TxRunner
-	secManager *security.SecurityManager
-	mailer     mailer.Mailer
+	repo          postgres.Querier
+	txRunner      TxRunner
+	secManager    *security.SecurityManager
+	mailer        mailer.Mailer
+	storage       storage.StorageProvider
+	mu            sync.Mutex
+	loginFailures map[string]loginAttemptState
 }
 
 func NewAuthService(repo postgres.Querier, secManager *security.SecurityManager) *AuthService {
 	return &AuthService{
-		repo:       repo,
-		secManager: secManager,
-		mailer:     &mailer.NoopMailer{},
+		repo:          repo,
+		secManager:    secManager,
+		mailer:        &mailer.NoopMailer{},
+		loginFailures: make(map[string]loginAttemptState),
 	}
 }
 
@@ -53,6 +75,13 @@ func (s *AuthService) WithTxRunner(txRunner TxRunner) *AuthService {
 func (s *AuthService) WithMailer(m mailer.Mailer) *AuthService {
 	if m != nil {
 		s.mailer = m
+	}
+	return s
+}
+
+func (s *AuthService) WithStorage(st storage.StorageProvider) *AuthService {
+	if st != nil {
+		s.storage = st
 	}
 	return s
 }
@@ -74,10 +103,85 @@ type UserProfile struct {
 	ID        uuid.UUID `json:"id"`
 	Email     string    `json:"email"`
 	Currency  string    `json:"currency"`
+	FirstName string    `json:"first_name,omitempty"`
+	LastName  string    `json:"last_name,omitempty"`
+	Username  string    `json:"username,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type AccountDeletionReceipt struct {
+	Deleted              bool      `json:"deleted"`
+	DeletedAt            time.Time `json:"deleted_at"`
+	SubscriptionsRemoved bool      `json:"subscriptions_removed"`
+	WarrantiesRemoved    bool      `json:"warranties_removed"`
+	ReceiptsRemoved      int       `json:"receipts_removed"`
+	SessionsRevoked      bool      `json:"sessions_revoked"`
+}
+
+func truncateField(v string, maxLen int) string {
+	v = strings.TrimSpace(v)
+	if len(v) > maxLen {
+		return v[:maxLen]
+	}
+	return v
+}
+
+func (s *AuthService) isEmailLocked(email string, now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state, ok := s.loginFailures[email]
+	if !ok {
+		return false
+	}
+	if !state.lockedUntil.IsZero() && now.Before(state.lockedUntil) {
+		return true
+	}
+	if !state.lockedUntil.IsZero() && !now.Before(state.lockedUntil) {
+		delete(s.loginFailures, email)
+	}
+	return false
+}
+
+func (s *AuthService) recordLoginFailure(email string, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.loginFailures) >= maxLoginTrackEntries {
+		for k, st := range s.loginFailures {
+			if now.Sub(st.lastSeen) > loginLockoutDuration {
+				delete(s.loginFailures, k)
+			}
+		}
+		if len(s.loginFailures) >= maxLoginTrackEntries {
+			for k := range s.loginFailures {
+				delete(s.loginFailures, k)
+				break
+			}
+		}
+	}
+	state := s.loginFailures[email]
+	if now.Sub(state.lastSeen) > loginLockoutDuration {
+		state.count = 0
+		state.lockedUntil = time.Time{}
+	}
+	state.count++
+	state.lastSeen = now
+	if state.count >= maxLoginFailuresBeforeLockout {
+		state.lockedUntil = now.Add(loginLockoutDuration)
+	}
+	s.loginFailures[email] = state
+}
+
+func (s *AuthService) clearLoginFailures(email string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.loginFailures, strings.ToLower(strings.TrimSpace(email)))
+}
+
 func (s *AuthService) Register(ctx context.Context, email, password, currency string) (*UserProfile, error) {
+	return s.RegisterWithProfile(ctx, email, password, currency, "", "", "")
+}
+
+func (s *AuthService) RegisterWithProfile(ctx context.Context, email, password, currency, firstName, lastName, username string) (*UserProfile, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
 	if email == "" {
 		return nil, errors.New("email cannot be empty")
@@ -98,7 +202,11 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		currency = "USD"
 	}
 
-	// Verify email is not already registered
+	firstName = truncateField(firstName, 100)
+	lastName = truncateField(lastName, 100)
+	username = strings.ToLower(truncateField(username, 100))
+
+	// Verify email is not already registered (case-insensitive)
 	_, err := s.repo.GetUserByEmail(ctx, email)
 	if err == nil {
 		return nil, ErrUserAlreadyExists
@@ -116,6 +224,9 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		Email:        email,
 		PasswordHash: hash,
 		Currency:     currency,
+		FirstName:    firstName,
+		LastName:     lastName,
+		Username:     username,
 	})
 	if err != nil {
 		var pgErr *pgconn.PgError
@@ -132,24 +243,33 @@ func (s *AuthService) Register(ctx context.Context, email, password, currency st
 		ID:        uuid.UUID(user.ID.Bytes),
 		Email:     user.Email,
 		Currency:  user.Currency,
+		FirstName: user.FirstName,
+		LastName:  user.LastName,
+		Username:  user.Username,
 		CreatedAt: user.CreatedAt.Time,
 	}, nil
 }
 
 func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthTokens, *UserProfile, error) {
 	email = strings.ToLower(strings.TrimSpace(email))
+	now := time.Now()
+	if s.isEmailLocked(email, now) {
+		return nil, nil, ErrAccountLocked
+	}
 
 	user, err := s.repo.GetUserByEmail(ctx, email)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			// Defend against timing attacks: execute dummy Argon2id verification so duration matches
 			_ = s.secManager.VerifyPassword(password, security.DummyArgon2idHash)
+			s.recordLoginFailure(email, now)
 			return nil, nil, ErrInvalidCredentials
 		}
 		return nil, nil, err
 	}
 
 	if err := s.secManager.VerifyPassword(password, user.PasswordHash); err != nil {
+		s.recordLoginFailure(email, now)
 		return nil, nil, ErrInvalidCredentials
 	}
 
@@ -158,10 +278,15 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (*AuthT
 		return nil, nil, err
 	}
 
+	s.clearLoginFailures(email)
+
 	profile := &UserProfile{
 		ID:        uuid.UUID(user.ID.Bytes),
 		Email:     user.Email,
 		Currency:  user.Currency,
+		FirstName: user.FirstName,
+		LastName:  user.LastName,
+		Username:  user.Username,
 		CreatedAt: user.CreatedAt.Time,
 	}
 
@@ -401,6 +526,9 @@ func (s *AuthService) ResetPasswordWithOTP(ctx context.Context, email, otp, newP
 			ID:        uuid.UUID(userRow.ID.Bytes),
 			Email:     userRow.Email,
 			Currency:  userRow.Currency,
+			FirstName: userRow.FirstName,
+			LastName:  userRow.LastName,
+			Username:  userRow.Username,
 			CreatedAt: userRow.CreatedAt.Time,
 		}
 		return nil
@@ -409,7 +537,95 @@ func (s *AuthService) ResetPasswordWithOTP(ctx context.Context, email, otp, newP
 		return nil, nil, txErr
 	}
 
+	s.clearLoginFailures(email)
 	return newTokens, profile, nil
+}
+
+// DeleteAccount verifies user credentials and confirmation phrase, then permanently erases
+// the user account, cascading subscriptions, warranties, tokens, OTPs, notification dedup keys,
+// and owned receipt files in cloud object storage.
+func (s *AuthService) DeleteAccount(ctx context.Context, userID uuid.UUID, password, confirmation string) (*AccountDeletionReceipt, error) {
+	if userID == uuid.Nil {
+		return nil, domain.ErrUnauthorized
+	}
+	if !strings.EqualFold(strings.TrimSpace(confirmation), "DELETE") {
+		return nil, ErrDeleteConfirmationRequired
+	}
+
+	pgUID := domain.UUIDToPgtype(userID)
+	user, err := s.repo.GetUserAuthByID(ctx, pgUID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, domain.ErrNotFound
+		}
+		return nil, err
+	}
+
+	if err := s.secManager.VerifyPassword(password, user.PasswordHash); err != nil {
+		return nil, ErrInvalidCredentials
+	}
+
+	var receiptURLs []pgtype.Text
+	txErr := s.runInTx(ctx, func(q postgres.Querier) error {
+		urls, err := q.ListWarrantyReceiptURLsByUser(ctx, pgUID)
+		if err != nil {
+			return err
+		}
+		receiptURLs = urls
+
+		if err := q.DeleteDispatchedNotificationsByUser(ctx, pgUID); err != nil {
+			return err
+		}
+
+		deletedRows, err := q.DeleteUserByID(ctx, pgUID)
+		if err != nil {
+			return err
+		}
+		if deletedRows == 0 {
+			return domain.ErrNotFound
+		}
+		return nil
+	})
+	if txErr != nil {
+		return nil, txErr
+	}
+
+	s.clearLoginFailures(user.Email)
+
+	receiptsRemoved := 0
+	if s.storage != nil && len(receiptURLs) > 0 {
+		expectedPrefix := fmt.Sprintf("receipts/%s/", userID.String())
+		delCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		for _, rawURL := range receiptURLs {
+			u := domain.PgtypeToText(rawURL)
+			if u == "" || !strings.Contains(u, expectedPrefix) {
+				continue
+			}
+			idx := strings.Index(u, expectedPrefix)
+			key := u[idx:]
+			if qIdx := strings.IndexAny(key, "?#"); qIdx != -1 {
+				key = key[:qIdx]
+			}
+			if strings.Contains(key, "..") || !strings.HasPrefix(key, expectedPrefix) {
+				continue
+			}
+			if err := s.storage.DeleteObject(delCtx, key); err != nil {
+				log.Printf("[STORAGE WARN] Account deletion failed to delete receipt object %q: %v", key, err)
+				continue
+			}
+			receiptsRemoved++
+		}
+	}
+
+	return &AccountDeletionReceipt{
+		Deleted:              true,
+		DeletedAt:            time.Now().UTC(),
+		SubscriptionsRemoved: true,
+		WarrantiesRemoved:    true,
+		ReceiptsRemoved:      receiptsRemoved,
+		SessionsRevoked:      true,
+	}, nil
 }
 
 // RegisterPushToken stores or reassigns an Expo push token for the authenticated user.
