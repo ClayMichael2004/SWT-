@@ -7,13 +7,34 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 )
 
-var ErrMailerNotConfigured = errors.New("email service is not configured")
+var (
+	ErrMailerNotConfigured = errors.New("email service is not configured")
+	ErrEmailDeliveryFailed = errors.New("email delivery failed")
+)
+
+// DeliveryError wraps provider-level email transport or HTTP errors safely (no secrets or OTPs).
+type DeliveryError struct {
+	StatusCode      int
+	ProviderMessage string
+}
+
+func (e *DeliveryError) Error() string {
+	if e.StatusCode > 0 {
+		return fmt.Sprintf("brevo email delivery failed with status %d: %s", e.StatusCode, e.ProviderMessage)
+	}
+	return fmt.Sprintf("brevo email delivery failed: %s", e.ProviderMessage)
+}
+
+func (e *DeliveryError) Unwrap() error {
+	return ErrEmailDeliveryFailed
+}
 
 const defaultBrevoEndpoint = "https://api.brevo.com/v3/smtp/email"
 
@@ -113,7 +134,7 @@ func (m *BrevoMailer) SendPasswordResetOTP(ctx context.Context, toEmail, otp str
 
 	resp, err := m.HTTPClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrEmailDeliveryFailed, err)
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -122,7 +143,10 @@ func (m *BrevoMailer) SendPasswordResetOTP(ctx context.Context, toEmail, otp str
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		bodySnippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("brevo email delivery failed with status %d: %s", resp.StatusCode, strings.TrimSpace(string(bodySnippet)))
+		return &DeliveryError{
+			StatusCode:      resp.StatusCode,
+			ProviderMessage: strings.TrimSpace(string(bodySnippet)),
+		}
 	}
 
 	return nil
@@ -147,8 +171,17 @@ func NewMailerFromEnv() Mailer {
 	fromName := strings.TrimSpace(os.Getenv("MAIL_FROM_NAME"))
 	endpoint := strings.TrimSpace(os.Getenv("BREVO_API_URL"))
 
+	if strings.HasPrefix(apiKey, "xsmtpsib-") {
+		log.Println("[MAILER WARN] BREVO_API_KEY looks like an SMTP key (xsmtpsib-); Brevo HTTP API requires a v3 API key (xkeysib-)")
+	}
 	if apiKey != "" && fromEmail != "" {
+		log.Printf("[MAILER] Brevo transactional mailer configured (sender: %s)", fromEmail)
 		return NewBrevoMailer(apiKey, fromEmail, fromName, endpoint)
+	}
+	if apiKey == "" && fromEmail != "" {
+		log.Println("[MAILER WARN] MAIL_FROM_EMAIL is set but BREVO_API_KEY is missing")
+	} else if apiKey != "" && fromEmail == "" {
+		log.Println("[MAILER WARN] BREVO_API_KEY is set but MAIL_FROM_EMAIL is missing")
 	}
 	return &NoopMailer{}
 }
