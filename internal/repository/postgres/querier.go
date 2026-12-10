@@ -18,7 +18,9 @@ type Querier interface {
 	CreateSubscription(ctx context.Context, arg CreateSubscriptionParams) (Subscription, error)
 	CreateUser(ctx context.Context, arg CreateUserParams) (CreateUserRow, error)
 	CreateWarranty(ctx context.Context, arg CreateWarrantyParams) (Warranty, error)
+	DeleteDispatchedNotificationsByUser(ctx context.Context, userID pgtype.UUID) error
 	DeleteSubscription(ctx context.Context, arg DeleteSubscriptionParams) (int64, error)
+	DeleteUserByID(ctx context.Context, id pgtype.UUID) (int64, error)
 	DeleteUserPushToken(ctx context.Context, arg DeleteUserPushTokenParams) error
 	DeleteWarranty(ctx context.Context, arg DeleteWarrantyParams) (int64, error)
 	DeleteWarrantyReturning(ctx context.Context, arg DeleteWarrantyReturningParams) (pgtype.Text, error)
@@ -30,8 +32,8 @@ type Querier interface {
 	GetSubscriptionSummaryByUser(ctx context.Context, userID pgtype.UUID) ([]GetSubscriptionSummaryByUserRow, error)
 	GetUpcomingRenewals(ctx context.Context) ([]Subscription, error)
 	GetUpcomingRenewalsWithUser(ctx context.Context) ([]GetUpcomingRenewalsWithUserRow, error)
-	GetUserAuthByID(ctx context.Context, id pgtype.UUID) (User, error)
-	GetUserByEmail(ctx context.Context, email string) (User, error)
+	GetUserAuthByID(ctx context.Context, id pgtype.UUID) (GetUserAuthByIDRow, error)
+	GetUserByEmail(ctx context.Context, lower string) (GetUserByEmailRow, error)
 	GetUserByID(ctx context.Context, id pgtype.UUID) (GetUserByIDRow, error)
 	GetValidRefreshToken(ctx context.Context, tokenHash string) (RefreshToken, error)
 	GetWarrantyByID(ctx context.Context, arg GetWarrantyByIDParams) (Warranty, error)
@@ -42,6 +44,7 @@ type Querier interface {
 	ListUserPushTokens(ctx context.Context, userID pgtype.UUID) ([]string, error)
 	ListWarrantiesByUser(ctx context.Context, userID pgtype.UUID) ([]Warranty, error)
 	ListWarrantiesByUserPaginated(ctx context.Context, arg ListWarrantiesByUserPaginatedParams) ([]Warranty, error)
+	ListWarrantyReceiptURLsByUser(ctx context.Context, userID pgtype.UUID) ([]pgtype.Text, error)
 	PruneDispatchedNotifications(ctx context.Context) error
 	PruneExpiredPasswordResetOTPs(ctx context.Context) error
 	PruneExpiredRefreshTokens(ctx context.Context) error

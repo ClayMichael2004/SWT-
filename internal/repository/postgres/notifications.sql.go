@@ -27,6 +27,22 @@ func (q *Queries) ClaimNotificationDispatch(ctx context.Context, dedupKey string
 	return dedup_key, err
 }
 
+const deleteDispatchedNotificationsByUser = `-- name: DeleteDispatchedNotificationsByUser :exec
+DELETE FROM dispatched_notifications dn
+WHERE EXISTS (
+    SELECT 1 FROM subscriptions s
+    WHERE s.user_id = $1 AND dn.dedup_key LIKE 'sub:' || s.id::text || ':%'
+) OR EXISTS (
+    SELECT 1 FROM warranties w
+    WHERE w.user_id = $1 AND dn.dedup_key LIKE 'war:' || w.id::text || ':%'
+)
+`
+
+func (q *Queries) DeleteDispatchedNotificationsByUser(ctx context.Context, userID pgtype.UUID) error {
+	_, err := q.db.Exec(ctx, deleteDispatchedNotificationsByUser, userID)
+	return err
+}
+
 const deleteUserPushToken = `-- name: DeleteUserPushToken :exec
 DELETE FROM user_push_tokens
 WHERE user_id = $1 AND expo_push_token = $2
