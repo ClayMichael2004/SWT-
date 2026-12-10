@@ -1,6 +1,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppSettings, AuthTokens, AuthUser, Subscription, Warranty } from '../types';
-import { generateSecureSyncSecret, hashPin, isLegacyPinHash, verifyPin } from '../utils/crypto';
+import {
+  deriveBackendPassword,
+  generateSecureSyncSecret,
+  hashPin,
+  isLegacyPinHash,
+  verifyPin,
+} from '../utils/crypto';
 import { secureStore } from './secureStore';
 
 const STORAGE_KEYS = {
@@ -154,7 +160,10 @@ export const storage = {
     }
   },
 
-  registerUser: async (newUser: Omit<AuthUser, 'id'>): Promise<AuthUser> => {
+  registerUser: async (
+    newUser: Omit<AuthUser, 'id'>,
+    options?: { id?: string; syncSecret?: string }
+  ): Promise<AuthUser> => {
     const users = await storage.loadRegisteredUsers();
     const existing = users.find(
       (u) =>
@@ -165,18 +174,20 @@ export const storage = {
       throw new Error('An account with this email or username already exists.');
     }
 
-    const id = `usr_${Date.now()}`;
+    const id = options?.id || `usr_${Date.now()}`;
     if (newUser.pin) {
       const pinHash = hashPin(newUser.pin, id);
       await secureStore.saveUserPinHash(id, pinHash);
     }
-    // Provision high-entropy device-bound sync credential in hardware-backed storage
-    await secureStore.saveUserSyncSecret(id, generateSecureSyncSecret());
+    const syncSecret =
+      options?.syncSecret ||
+      (newUser.pin ? deriveBackendPassword(newUser.email, newUser.pin) : generateSecureSyncSecret());
+    await secureStore.saveUserSyncSecret(id, syncSecret);
 
     const safeCreated = sanitizeUserForAsyncStorage({
       ...newUser,
       id,
-      created_at: new Date().toISOString(),
+      created_at: newUser.created_at || new Date().toISOString(),
     });
 
     const updated = [...users, safeCreated];
@@ -254,6 +265,14 @@ export const storage = {
     }
   },
 
+  getUserSyncSecret: async (userId: string): Promise<string | null> => {
+    return secureStore.loadUserSyncSecret(userId);
+  },
+
+  setUserSyncSecret: async (userId: string, secret: string): Promise<void> => {
+    await secureStore.saveUserSyncSecret(userId, secret);
+  },
+
   getOrCreateSyncSecret: async (userId: string): Promise<string> => {
     const existing = await secureStore.loadUserSyncSecret(userId);
     if (existing) return existing;
@@ -263,11 +282,13 @@ export const storage = {
   },
 
   upsertRecoveredUser: async (params: {
+    id?: string;
     email: string;
     pin: string;
     currency?: string;
     syncSecret: string;
     firstName?: string;
+    lastName?: string;
     username?: string;
   }): Promise<AuthUser> => {
     const cleanEmail = params.email.trim().toLowerCase();
@@ -280,6 +301,9 @@ export const storage = {
       await secureStore.saveUserSyncSecret(target.id, params.syncSecret);
       const safeUser = sanitizeUserForAsyncStorage({
         ...target,
+        firstName: params.firstName?.trim() || target.firstName,
+        lastName: params.lastName !== undefined ? params.lastName.trim() : target.lastName,
+        username: params.username?.trim().toLowerCase() || target.username,
         currency: params.currency || target.currency || 'USD',
       });
       const updatedUsers = [...users];
@@ -292,7 +316,7 @@ export const storage = {
     const emailLocal = cleanEmail.split('@')[0] || 'User';
     const displayFirst =
       params.firstName?.trim() || emailLocal.charAt(0).toUpperCase() + emailLocal.slice(1);
-    const id = `usr_${Date.now()}`;
+    const id = params.id || `usr_${Date.now()}`;
     await secureStore.saveUserPinHash(id, hashPin(params.pin, id));
     await secureStore.saveUserSyncSecret(id, params.syncSecret);
 
@@ -300,7 +324,7 @@ export const storage = {
       id,
       email: cleanEmail,
       firstName: displayFirst,
-      lastName: '',
+      lastName: params.lastName?.trim() || '',
       username: (params.username || emailLocal).toLowerCase(),
       currency: params.currency || 'USD',
       created_at: new Date().toISOString(),
@@ -311,6 +335,46 @@ export const storage = {
     );
     await storage.saveLastSignedInUserId(id);
     return safeCreated;
+  },
+
+  deleteLocalUser: async (userId: string): Promise<void> => {
+    try {
+      await secureStore.deleteUserPinHash(userId);
+      await secureStore.deleteUserSyncSecret(userId);
+      await secureStore.clearAuthTokens();
+
+      const keysToRemove = [
+        `@swt_user_subs_${userId}`,
+        `@swt_user_warranties_${userId}`,
+        `@swt_sync_queue_v1_${userId}`,
+        `@swt_user_notifs_${userId}`,
+        STORAGE_KEYS.AUTH_USER,
+        STORAGE_KEYS.AUTH_TOKENS,
+        STORAGE_KEYS.LAST_ACTIVE_AT,
+        STORAGE_KEYS.LEGACY_AUTH_USER,
+        STORAGE_KEYS.LEGACY_AUTH_TOKENS,
+      ];
+      await AsyncStorage.multiRemove(keysToRemove);
+
+      const users = await storage.loadRegisteredUsers();
+      const remaining = users.filter((u) => u.id !== userId);
+      if (remaining.length > 0) {
+        await AsyncStorage.setItem(STORAGE_KEYS.REGISTERED_USERS, JSON.stringify(remaining));
+      } else {
+        await AsyncStorage.removeItem(STORAGE_KEYS.REGISTERED_USERS);
+      }
+
+      const lastId = await storage.loadLastSignedInUserId();
+      if (lastId === userId) {
+        if (remaining.length > 0) {
+          await storage.saveLastSignedInUserId(remaining[0].id);
+        } else {
+          await AsyncStorage.removeItem(STORAGE_KEYS.LAST_SIGNED_IN_USER_ID);
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to erase local user vault', e);
+    }
   },
 
   saveLastSignedInUserId: async (userId: string): Promise<void> => {
