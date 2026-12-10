@@ -95,6 +95,9 @@ func (w *RenewalWorker) RunOnce(ctx context.Context) (int, int, error) {
 	if err := w.repo.PruneExpiredRefreshTokens(ctx); err != nil {
 		log.Printf("[WORKER WARN] Failed to prune expired refresh tokens: %v", err)
 	}
+	if err := w.repo.PruneExpiredPasswordResetOTPs(ctx); err != nil {
+		log.Printf("[WORKER WARN] Failed to prune expired password reset OTPs: %v", err)
+	}
 
 	tokenCache := make(map[string][]string)
 

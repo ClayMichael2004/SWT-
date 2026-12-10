@@ -20,10 +20,7 @@ const STORAGE_KEYS = {
   LEGACY_REGISTERED_USERS: '@swt_vault_registered_users_v1',
 };
 
-const ENV_API_URL =
-  typeof process !== 'undefined' && process.env?.EXPO_PUBLIC_API_URL
-    ? process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, '')
-    : '';
+const ENV_API_URL = (process.env.EXPO_PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
 
 export const defaultSettings: AppSettings = {
   theme: 'dark',
@@ -263,6 +260,57 @@ export const storage = {
     const generated = generateSecureSyncSecret();
     await secureStore.saveUserSyncSecret(userId, generated);
     return generated;
+  },
+
+  upsertRecoveredUser: async (params: {
+    email: string;
+    pin: string;
+    currency?: string;
+    syncSecret: string;
+    firstName?: string;
+    username?: string;
+  }): Promise<AuthUser> => {
+    const cleanEmail = params.email.trim().toLowerCase();
+    const users = await storage.loadRegisteredUsers();
+    const existingIdx = users.findIndex((u) => u.email.toLowerCase() === cleanEmail);
+
+    if (existingIdx !== -1) {
+      const target = users[existingIdx];
+      await secureStore.saveUserPinHash(target.id, hashPin(params.pin, target.id));
+      await secureStore.saveUserSyncSecret(target.id, params.syncSecret);
+      const safeUser = sanitizeUserForAsyncStorage({
+        ...target,
+        currency: params.currency || target.currency || 'USD',
+      });
+      const updatedUsers = [...users];
+      updatedUsers[existingIdx] = safeUser;
+      await AsyncStorage.setItem(STORAGE_KEYS.REGISTERED_USERS, JSON.stringify(updatedUsers));
+      await storage.saveLastSignedInUserId(safeUser.id);
+      return safeUser;
+    }
+
+    const emailLocal = cleanEmail.split('@')[0] || 'User';
+    const displayFirst =
+      params.firstName?.trim() || emailLocal.charAt(0).toUpperCase() + emailLocal.slice(1);
+    const id = `usr_${Date.now()}`;
+    await secureStore.saveUserPinHash(id, hashPin(params.pin, id));
+    await secureStore.saveUserSyncSecret(id, params.syncSecret);
+
+    const safeCreated = sanitizeUserForAsyncStorage({
+      id,
+      email: cleanEmail,
+      firstName: displayFirst,
+      lastName: '',
+      username: (params.username || emailLocal).toLowerCase(),
+      currency: params.currency || 'USD',
+      created_at: new Date().toISOString(),
+    });
+    await AsyncStorage.setItem(
+      STORAGE_KEYS.REGISTERED_USERS,
+      JSON.stringify([...users, safeCreated])
+    );
+    await storage.saveLastSignedInUserId(id);
+    return safeCreated;
   },
 
   saveLastSignedInUserId: async (userId: string): Promise<void> => {

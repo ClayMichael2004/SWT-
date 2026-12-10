@@ -13,10 +13,7 @@ import {
   Warranty,
 } from '../types';
 
-const ENV_API_URL =
-  typeof process !== 'undefined' && process.env?.EXPO_PUBLIC_API_URL
-    ? process.env.EXPO_PUBLIC_API_URL.trim().replace(/\/+$/, '')
-    : '';
+const ENV_API_URL = (process.env.EXPO_PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
 
 const DEFAULT_BASE_URL =
   ENV_API_URL || (typeof __DEV__ !== 'undefined' && __DEV__ ? 'http://localhost:8080' : '');
@@ -27,12 +24,14 @@ let refreshToken: string | null = null;
 let onTokensRefreshedCb: ((tokens: AuthTokens | null) => Promise<void> | void) | null = null;
 let inFlightRefresh: Promise<AuthTokens | null> | null = null;
 
-const REQUEST_TIMEOUT_MS = 15000;
+const REQUEST_TIMEOUT_MS = 30000;
 const AUTH_SKIP_REFRESH_ENDPOINTS = new Set([
   '/api/v1/auth/login',
   '/api/v1/auth/register',
   '/api/v1/auth/refresh',
   '/api/v1/auth/logout',
+  '/api/v1/auth/forgot-password',
+  '/api/v1/auth/reset-password',
 ]);
 
 export const setApiBaseUrl = (url: string) => {
@@ -281,12 +280,12 @@ export const api = {
   getApiBaseUrl,
 
   // Health
-  checkHealth: async (overrideBaseUrl?: string): Promise<boolean> => {
+  checkHealth: async (overrideBaseUrl?: string, timeoutMs: number = 25000): Promise<boolean> => {
     const targetUrl = (overrideBaseUrl ?? currentBaseUrl).trim().replace(/\/+$/, '');
     if (!targetUrl) return false;
     try {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 8000);
+      const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
       const res = await fetch(`${targetUrl}/healthz`, {
         method: 'GET',
         signal: controller.signal,
@@ -380,6 +379,38 @@ export const api = {
         new_password: newPassword,
       }),
     });
+  },
+
+  forgotPassword: async (email: string): Promise<{ sent: boolean; message: string }> => {
+    return request<{ sent: boolean; message: string }>('/api/v1/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: email.trim().toLowerCase() }),
+    });
+  },
+
+  resetPasswordWithOtp: async (
+    email: string,
+    otp: string,
+    newPassword: string
+  ): Promise<{ user: AuthUser; tokens: AuthTokens }> => {
+    const data = await request<{ user: AuthUser; tokens: AuthTokens }>(
+      '/api/v1/auth/reset-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          otp: otp.trim(),
+          new_password: newPassword,
+        }),
+      }
+    );
+    if (data?.tokens?.access_token) {
+      setAuthToken(data.tokens.access_token);
+    }
+    if (data?.tokens?.refresh_token) {
+      setRefreshToken(data.tokens.refresh_token);
+    }
+    return data;
   },
 
   registerPushToken: async (expoPushToken: string, platform: string): Promise<void> => {

@@ -351,3 +351,170 @@ func TestAuthService_Logout(t *testing.T) {
 		}
 	})
 }
+
+type mockTestMailer struct {
+	configured bool
+	sentTo     string
+	sentOTP    string
+	sendErr    error
+	sendCount  int
+}
+
+func (m *mockTestMailer) IsConfigured() bool {
+	return m.configured
+}
+
+func (m *mockTestMailer) SendPasswordResetOTP(ctx context.Context, toEmail, otp string, expiresInMinutes int) error {
+	m.sentTo = toEmail
+	m.sentOTP = otp
+	m.sendCount++
+	return m.sendErr
+}
+
+func TestAuthService_PasswordResetOTP(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+	otpID := uuid.New()
+
+	t.Run("returns ErrEmailServiceUnavailable when mailer is unconfigured", func(t *testing.T) {
+		svc := service.NewAuthService(&MockQuerier{}, sec)
+		if err := svc.RequestPasswordReset(context.Background(), "user@example.com"); err != service.ErrEmailServiceUnavailable {
+			t.Fatalf("expected ErrEmailServiceUnavailable, got %v", err)
+		}
+	})
+
+	t.Run("anti-enumeration: unknown email returns nil without sending email", func(t *testing.T) {
+		tm := &mockTestMailer{configured: true}
+		mockRepo := &MockQuerier{
+			GetUserByEmailFunc: func(ctx context.Context, email string) (postgres.User, error) {
+				return postgres.User{}, pgx.ErrNoRows
+			},
+		}
+		svc := service.NewAuthService(mockRepo, sec).WithMailer(tm)
+		if err := svc.RequestPasswordReset(context.Background(), "missing@example.com"); err != nil {
+			t.Fatalf("expected nil on missing email, got %v", err)
+		}
+		if tm.sendCount != 0 {
+			t.Errorf("expected 0 emails sent for unknown address, got %d", tm.sendCount)
+		}
+	})
+
+	t.Run("enforces 60s resend cooldown", func(t *testing.T) {
+		tm := &mockTestMailer{configured: true}
+		mockRepo := &MockQuerier{
+			GetUserByEmailFunc: func(ctx context.Context, email string) (postgres.User, error) {
+				return postgres.User{ID: domain.UUIDToPgtype(testUID), Email: email}, nil
+			},
+			GetLatestActivePasswordResetOTPByEmailFunc: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				return postgres.PasswordResetOtp{
+					CreatedAt: domain.TimestamptzToPgtype(time.Now().Add(-15 * time.Second)),
+				}, nil
+			},
+		}
+		svc := service.NewAuthService(mockRepo, sec).WithMailer(tm)
+		if err := svc.RequestPasswordReset(context.Background(), "user@example.com"); err != service.ErrOTPResendCooldown {
+			t.Fatalf("expected ErrOTPResendCooldown, got %v", err)
+		}
+	})
+
+	t.Run("requests and verifies OTP to reset password and issue fresh tokens", func(t *testing.T) {
+		tm := &mockTestMailer{configured: true}
+		var savedOTPHash string
+		invalidatedPrior := false
+		consumed := false
+		updatedPass := false
+		revokedTokens := false
+
+		mockRepo := &MockQuerier{
+			GetUserByEmailFunc: func(ctx context.Context, email string) (postgres.User, error) {
+				return postgres.User{ID: domain.UUIDToPgtype(testUID), Email: email, Currency: "USD"}, nil
+			},
+			GetLatestActivePasswordResetOTPByEmailFunc: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				if savedOTPHash == "" {
+					return postgres.PasswordResetOtp{}, pgx.ErrNoRows
+				}
+				return postgres.PasswordResetOtp{
+					ID:        domain.UUIDToPgtype(otpID),
+					UserID:    domain.UUIDToPgtype(testUID),
+					Email:     email,
+					OtpHash:   savedOTPHash,
+					Attempts:  0,
+					ExpiresAt: domain.TimestamptzToPgtype(time.Now().Add(10 * time.Minute)),
+				}, nil
+			},
+			InvalidateActivePasswordResetOTPsByUserFunc: func(ctx context.Context, userID pgtype.UUID) error {
+				invalidatedPrior = true
+				return nil
+			},
+			CreatePasswordResetOTPFunc: func(ctx context.Context, arg postgres.CreatePasswordResetOTPParams) (postgres.PasswordResetOtp, error) {
+				savedOTPHash = arg.OtpHash
+				return postgres.PasswordResetOtp{ID: domain.UUIDToPgtype(otpID)}, nil
+			},
+			ConsumePasswordResetOTPIfValidFunc: func(ctx context.Context, id pgtype.UUID) (postgres.PasswordResetOtp, error) {
+				consumed = true
+				return postgres.PasswordResetOtp{ID: id}, nil
+			},
+			UpdateUserPasswordFunc: func(ctx context.Context, arg postgres.UpdateUserPasswordParams) error {
+				updatedPass = true
+				return nil
+			},
+			RevokeAllUserRefreshTokensFunc: func(ctx context.Context, userID pgtype.UUID) error {
+				revokedTokens = true
+				return nil
+			},
+			GetUserByIDFunc: func(ctx context.Context, id pgtype.UUID) (postgres.GetUserByIDRow, error) {
+				return postgres.GetUserByIDRow{
+					ID:        id,
+					Email:     "user@example.com",
+					Currency:  "USD",
+					CreatedAt: domain.TimestamptzToPgtype(time.Now()),
+				}, nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec).WithMailer(tm)
+		if err := svc.RequestPasswordReset(context.Background(), "User@Example.com"); err != nil {
+			t.Fatalf("RequestPasswordReset failed: %v", err)
+		}
+		if !invalidatedPrior || tm.sendCount != 1 || len(tm.sentOTP) != 6 {
+			t.Fatalf("expected prior OTPs invalidated and 6-digit OTP emailed, got count=%d otp=%q", tm.sendCount, tm.sentOTP)
+		}
+
+		tokens, profile, err := svc.ResetPasswordWithOTP(context.Background(), "user@example.com", tm.sentOTP, "NewSyncSecret123!")
+		if err != nil {
+			t.Fatalf("ResetPasswordWithOTP failed: %v", err)
+		}
+		if !consumed || !updatedPass || !revokedTokens {
+			t.Errorf("expected OTP consumed (%v), password updated (%v), tokens revoked (%v)", consumed, updatedPass, revokedTokens)
+		}
+		if tokens == nil || tokens.AccessToken == "" || profile == nil || profile.ID != testUID {
+			t.Errorf("expected valid tokens and profile back")
+		}
+	})
+
+	t.Run("increments failed OTP attempts and locks out at 5 tries", func(t *testing.T) {
+		var attempts int32 = 4
+		mockRepo := &MockQuerier{
+			GetLatestActivePasswordResetOTPByEmailFunc: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				return postgres.PasswordResetOtp{
+					ID:        domain.UUIDToPgtype(otpID),
+					UserID:    domain.UUIDToPgtype(testUID),
+					Email:     email,
+					OtpHash:   sec.HashOTP(email, "654321"),
+					Attempts:  attempts,
+					ExpiresAt: domain.TimestamptzToPgtype(time.Now().Add(5 * time.Minute)),
+				}, nil
+			},
+			IncrementPasswordResetOTPAttemptsFunc: func(ctx context.Context, id pgtype.UUID) (postgres.IncrementPasswordResetOTPAttemptsRow, error) {
+				attempts++
+				return postgres.IncrementPasswordResetOTPAttemptsRow{Attempts: attempts}, nil
+			},
+		}
+
+		svc := service.NewAuthService(mockRepo, sec)
+		_, _, err := svc.ResetPasswordWithOTP(context.Background(), "user@example.com", "000000", "NewSyncSecret123!")
+		if err != service.ErrOTPTooManyAttempts {
+			t.Fatalf("expected ErrOTPTooManyAttempts on 5th wrong OTP, got %v", err)
+		}
+	})
+}

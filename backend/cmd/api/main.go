@@ -13,6 +13,7 @@ import (
 
 	httpHandler "swt-backend/internal/handler/http"
 	"swt-backend/internal/handler/http/middleware"
+	"swt-backend/internal/platform/mailer"
 	"swt-backend/internal/platform/notification"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/platform/storage"
@@ -102,8 +103,9 @@ func main() {
 	// Security & Services
 	queries := postgres.New(pool)
 	txRunner := service.NewPGXTxRunner(pool)
+	mailProvider := mailer.NewMailerFromEnv()
 	secManager := security.NewSecurityManager(jwtSecret, 15*time.Minute)
-	authService := service.NewAuthService(queries, secManager).WithTxRunner(txRunner)
+	authService := service.NewAuthService(queries, secManager).WithTxRunner(txRunner).WithMailer(mailProvider)
 	subService := service.NewSubscriptionService(queries)
 	warrantyService := service.NewWarrantyService(queries, storageProvider).WithTxRunner(txRunner)
 
@@ -180,6 +182,8 @@ func main() {
 			auth.POST("/login", authHandler.Login)
 			auth.POST("/refresh", authHandler.Refresh)
 			auth.POST("/logout", authHandler.Logout)
+			auth.POST("/forgot-password", authHandler.ForgotPassword)
+			auth.POST("/reset-password", authHandler.ResetPassword)
 		}
 
 		// Protected Domain routes
@@ -258,6 +262,9 @@ func ensureSchemaUpgrades(ctx context.Context, pool *pgxpool.Pool) error {
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_active_user ON refresh_tokens(user_id) WHERE revoked_at IS NULL`,
 		`CREATE INDEX IF NOT EXISTS idx_refresh_tokens_expires_at ON refresh_tokens(expires_at)`,
 		`DO $$ BEGIN ALTER TABLE warranties ADD CONSTRAINT chk_warranties_expiry_gte_purchase CHECK (expiry_date >= purchase_date) NOT VALID; EXCEPTION WHEN duplicate_object THEN null; END $$`,
+		`CREATE TABLE IF NOT EXISTS password_reset_otps (id UUID PRIMARY KEY DEFAULT gen_random_uuid(), user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, email VARCHAR(255) NOT NULL, otp_hash VARCHAR(64) NOT NULL, attempts INT NOT NULL DEFAULT 0, expires_at TIMESTAMPTZ NOT NULL, consumed_at TIMESTAMPTZ, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`,
+		`CREATE INDEX IF NOT EXISTS idx_password_reset_otps_active_email ON password_reset_otps(email, created_at DESC) WHERE consumed_at IS NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_password_reset_otps_expires_at ON password_reset_otps(expires_at)`,
 	}
 
 	for _, stmt := range statements {

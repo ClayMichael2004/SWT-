@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"swt-backend/internal/domain"
+	"swt-backend/internal/platform/mailer"
 	"swt-backend/internal/platform/security"
 	"swt-backend/internal/repository/postgres"
 
@@ -20,26 +21,39 @@ import (
 )
 
 var (
-	ErrUserAlreadyExists = errors.New("user with this email already exists")
-	ErrInvalidCredentials = errors.New("invalid email or password")
-	ErrInvalidRefreshToken = errors.New("invalid or expired refresh token")
+	ErrUserAlreadyExists      = errors.New("user with this email already exists")
+	ErrInvalidCredentials     = errors.New("invalid email or password")
+	ErrInvalidRefreshToken    = errors.New("invalid or expired refresh token")
+	ErrInvalidOrExpiredOTP    = errors.New("invalid or expired verification code")
+	ErrOTPTooManyAttempts     = errors.New("too many invalid code attempts; please request a new code")
+	ErrOTPResendCooldown      = errors.New("please wait a moment before requesting another code")
+	ErrEmailServiceUnavailable = errors.New("email verification service is not configured")
 )
 
 type AuthService struct {
 	repo       postgres.Querier
 	txRunner   TxRunner
 	secManager *security.SecurityManager
+	mailer     mailer.Mailer
 }
 
 func NewAuthService(repo postgres.Querier, secManager *security.SecurityManager) *AuthService {
 	return &AuthService{
 		repo:       repo,
 		secManager: secManager,
+		mailer:     &mailer.NoopMailer{},
 	}
 }
 
 func (s *AuthService) WithTxRunner(txRunner TxRunner) *AuthService {
 	s.txRunner = txRunner
+	return s
+}
+
+func (s *AuthService) WithMailer(m mailer.Mailer) *AuthService {
+	if m != nil {
+		s.mailer = m
+	}
 	return s
 }
 
@@ -247,6 +261,155 @@ func (s *AuthService) ChangePassword(ctx context.Context, userID uuid.UUID, curr
 		}
 		return q.RevokeAllUserRefreshTokens(ctx, domain.UUIDToPgtype(userID))
 	})
+}
+
+// RequestPasswordReset generates a single-use 6-digit OTP and emails it via the configured mailer.
+// Returns nil when the email is unregistered so callers cannot enumerate existing accounts.
+func (s *AuthService) RequestPasswordReset(ctx context.Context, email string) error {
+	if s.mailer == nil || !s.mailer.IsConfigured() {
+		return ErrEmailServiceUnavailable
+	}
+
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return errors.New("email cannot be empty")
+	}
+	if _, err := mail.ParseAddress(email); err != nil || !strings.Contains(email, "@") {
+		return errors.New("invalid email address format")
+	}
+
+	user, err := s.repo.GetUserByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+
+	latest, errLatest := s.repo.GetLatestActivePasswordResetOTPByEmail(ctx, user.Email)
+	if errLatest == nil && latest.CreatedAt.Valid && time.Since(latest.CreatedAt.Time) < 60*time.Second {
+		return ErrOTPResendCooldown
+	}
+	if errLatest != nil && !errors.Is(errLatest, pgx.ErrNoRows) {
+		return errLatest
+	}
+
+	otp, err := security.GenerateNumericOTP(6)
+	if err != nil {
+		return err
+	}
+
+	otpHash := s.secManager.HashOTP(user.Email, otp)
+	expiresAt := time.Now().Add(10 * time.Minute)
+
+	if err := s.repo.InvalidateActivePasswordResetOTPsByUser(ctx, user.ID); err != nil {
+		return err
+	}
+
+	if _, err := s.repo.CreatePasswordResetOTP(ctx, postgres.CreatePasswordResetOTPParams{
+		UserID:    user.ID,
+		Email:     user.Email,
+		OtpHash:   otpHash,
+		ExpiresAt: domain.TimestamptzToPgtype(expiresAt),
+	}); err != nil {
+		return err
+	}
+
+	if err := s.mailer.SendPasswordResetOTP(ctx, user.Email, otp, 10); err != nil {
+		_ = s.repo.InvalidateActivePasswordResetOTPsByUser(ctx, user.ID)
+		return err
+	}
+	return nil
+}
+
+// ResetPasswordWithOTP verifies the single-use email OTP, updates the Argon2id password hash,
+// revokes prior refresh tokens, and issues a fresh session inside a single transaction.
+func (s *AuthService) ResetPasswordWithOTP(ctx context.Context, email, otp, newPassword string) (*AuthTokens, *UserProfile, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	otp = strings.TrimSpace(otp)
+	if email == "" || len(otp) != 6 {
+		return nil, nil, ErrInvalidOrExpiredOTP
+	}
+	for _, r := range otp {
+		if r < '0' || r > '9' {
+			return nil, nil, ErrInvalidOrExpiredOTP
+		}
+	}
+
+	if len(newPassword) < 8 {
+		return nil, nil, security.ErrPasswordTooShort
+	}
+	if len(newPassword) > 128 {
+		return nil, nil, security.ErrPasswordTooLong
+	}
+
+	rec, err := s.repo.GetLatestActivePasswordResetOTPByEmail(ctx, email)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, ErrInvalidOrExpiredOTP
+		}
+		return nil, nil, err
+	}
+
+	if rec.ConsumedAt.Valid || !rec.ExpiresAt.Valid || time.Now().After(rec.ExpiresAt.Time) || rec.Attempts >= 5 {
+		return nil, nil, ErrInvalidOrExpiredOTP
+	}
+
+	if !s.secManager.VerifyOTPHash(email, otp, rec.OtpHash) {
+		updatedAttempt, incErr := s.repo.IncrementPasswordResetOTPAttempts(ctx, rec.ID)
+		if incErr == nil && updatedAttempt.Attempts >= 5 {
+			return nil, nil, ErrOTPTooManyAttempts
+		}
+		return nil, nil, ErrInvalidOrExpiredOTP
+	}
+
+	newHash, err := s.secManager.HashPassword(newPassword)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	userUUID := uuid.UUID(rec.UserID.Bytes)
+	var newTokens *AuthTokens
+	var profile *UserProfile
+
+	txErr := s.runInTx(ctx, func(q postgres.Querier) error {
+		if _, err := q.ConsumePasswordResetOTPIfValid(ctx, rec.ID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrInvalidOrExpiredOTP
+			}
+			return err
+		}
+		if err := q.UpdateUserPassword(ctx, postgres.UpdateUserPasswordParams{
+			ID:           rec.UserID,
+			PasswordHash: newHash,
+		}); err != nil {
+			return err
+		}
+		if err := q.RevokeAllUserRefreshTokens(ctx, rec.UserID); err != nil {
+			return err
+		}
+		tokens, err := s.issueTokenPairWithRepo(ctx, q, userUUID)
+		if err != nil {
+			return err
+		}
+		userRow, err := q.GetUserByID(ctx, rec.UserID)
+		if err != nil {
+			return err
+		}
+		newTokens = tokens
+		profile = &UserProfile{
+			ID:        uuid.UUID(userRow.ID.Bytes),
+			Email:     userRow.Email,
+			Currency:  userRow.Currency,
+			CreatedAt: userRow.CreatedAt.Time,
+		}
+		return nil
+	})
+	if txErr != nil {
+		return nil, nil, txErr
+	}
+
+	return newTokens, profile, nil
 }
 
 // RegisterPushToken stores or reassigns an Expo push token for the authenticated user.
