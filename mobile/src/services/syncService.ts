@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { api, ApiError } from './api';
 import { storage } from './storage';
+import { deriveBackendPassword } from '../utils/crypto';
 
 export interface PendingSyncTask {
   id: string;
@@ -25,11 +26,7 @@ const QUEUE_KEY_PREFIX = '@swt_sync_queue_v1_';
 const MAX_TASK_ATTEMPTS = 6;
 const PASSIVE_PULL_COOLDOWN_MS = 30_000;
 
-// Legacy deterministic fallback only used to migrate old accounts seamlessly
-export function getBackendSecret(email: string, pin: string = '123456'): string {
-  const cleanEmail = email.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
-  return `SWT_Secure_Pass_${cleanEmail}_${pin}!`;
-}
+export const getBackendSecret = deriveBackendPassword;
 
 function inferMimeTypeFromUri(uri: string): { fileName: string; contentType: string } {
   const clean = uri.split('?')[0].toLowerCase();
@@ -326,8 +323,15 @@ class SyncService {
         }
       }
 
-      const syncSecret =
-        user.backendPassword || (await storage.getOrCreateSyncSecret(user.id));
+      let syncSecret = user.backendPassword || (await storage.getUserSyncSecret(user.id));
+      if (!syncSecret) {
+        if (pin) {
+          syncSecret = deriveBackendPassword(user.email, pin);
+          await storage.setUserSyncSecret(user.id, syncSecret);
+        } else {
+          syncSecret = await storage.getOrCreateSyncSecret(user.id);
+        }
+      }
 
       // Fresh signups register directly first instead of wasting 2 failed /login calls against rate limits
       if (options?.isNewUser) {
@@ -374,18 +378,19 @@ class SyncService {
         }
       } catch (err) {
         if (err instanceof ApiError && err.status === 401 && pin) {
-          try {
-            const legacySecret = getBackendSecret(user.email, pin);
-            const legacyLogin = await api.login(user.email, legacySecret);
-            if (legacyLogin?.tokens?.access_token) {
-              await api.changePassword(legacySecret, syncSecret).catch(() => {});
-              const freshLogin = await api.login(user.email, syncSecret).catch(() => legacyLogin);
-              await storage.saveAuth(user, freshLogin.tokens);
-              this.lastErrorByUser.delete(user.id);
-              return { ok: true };
+          const canonicalSecret = deriveBackendPassword(user.email, pin);
+          if (canonicalSecret !== syncSecret) {
+            try {
+              const canonicalLogin = await api.login(user.email, canonicalSecret);
+              if (canonicalLogin?.tokens?.access_token) {
+                await storage.setUserSyncSecret(user.id, canonicalSecret);
+                await storage.saveAuth(user, canonicalLogin.tokens);
+                this.lastErrorByUser.delete(user.id);
+                return { ok: true };
+              }
+            } catch {
+              // continue to registration attempt
             }
-          } catch {
-            // continue to registration attempt
           }
         }
 
@@ -420,6 +425,42 @@ class SyncService {
       if (this.inFlightSession.get(user.id) === promise) {
         this.inFlightSession.delete(user.id);
       }
+    }
+  }
+
+  // Upgrades a legacy random device-bound sync secret to the deterministic email+PIN credential
+  // so future reinstalls/new devices can sign back in with email + PIN cleanly.
+  async migrateLegacySyncSecretIfNeeded(user: AuthUser, pin: string): Promise<boolean> {
+    if (!pin) return false;
+    const canonicalSecret = deriveBackendPassword(user.email, pin);
+    const storedSecret = await storage.getUserSyncSecret(user.id);
+    if (!storedSecret || storedSecret === canonicalSecret) {
+      return false;
+    }
+
+    const session = await this.ensureBackendSessionDetailed(user, pin);
+    if (!session.ok) {
+      return false;
+    }
+
+    try {
+      await api.changePassword(storedSecret, canonicalSecret);
+      await storage.setUserSyncSecret(user.id, canonicalSecret);
+      try {
+        const freshLogin = await api.login(user.email, canonicalSecret);
+        if (freshLogin?.tokens?.access_token) {
+          await storage.saveAuth(user, freshLogin.tokens);
+        } else {
+          await storage.saveAuth(user, null);
+        }
+      } catch {
+        await storage.saveAuth(user, null);
+        api.setAuthToken(null);
+        api.setRefreshToken(null);
+      }
+      return true;
+    } catch {
+      return false;
     }
   }
 
