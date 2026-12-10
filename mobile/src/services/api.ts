@@ -1,6 +1,7 @@
 import * as FileSystem from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
 import {
+  AccountDeletionReceipt,
   AuthTokens,
   AuthUser,
   CreateSubscriptionPayload,
@@ -198,6 +199,24 @@ async function request<T>(
   return json.data as T;
 }
 
+function normalizeAuthUser(raw: any): AuthUser {
+  if (!raw) return raw;
+  const email = String(raw.email || '').trim().toLowerCase();
+  const emailLocal = email.split('@')[0] || 'User';
+  const rawFirst = raw.firstName ?? raw.first_name ?? '';
+  const rawLast = raw.lastName ?? raw.last_name ?? '';
+  const rawUsername = raw.username ?? '';
+  return {
+    id: String(raw.id || ''),
+    email,
+    firstName: rawFirst || emailLocal.charAt(0).toUpperCase() + emailLocal.slice(1),
+    lastName: rawLast || '',
+    username: rawUsername || emailLocal.toLowerCase(),
+    currency: raw.currency || 'USD',
+    created_at: raw.created_at,
+  };
+}
+
 function normalizeSubscription(item: any): Subscription {
   return {
     id: item.id || `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -319,19 +338,28 @@ export const api = {
   register: async (
     email: string,
     password: string,
-    currency: string = 'USD'
+    currency: string = 'USD',
+    profile?: { first_name?: string; last_name?: string; username?: string }
   ): Promise<AuthUser> => {
-    return request<AuthUser>('/api/v1/auth/register', {
+    const raw = await request<any>('/api/v1/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ email, password, currency }),
+      body: JSON.stringify({
+        email,
+        password,
+        currency,
+        ...(profile?.first_name ? { first_name: profile.first_name } : {}),
+        ...(profile?.last_name ? { last_name: profile.last_name } : {}),
+        ...(profile?.username ? { username: profile.username } : {}),
+      }),
     });
+    return normalizeAuthUser(raw);
   },
 
   login: async (
     email: string,
     password: string
   ): Promise<{ user: AuthUser; tokens: AuthTokens }> => {
-    const data = await request<{ user: AuthUser; tokens: AuthTokens }>('/api/v1/auth/login', {
+    const data = await request<{ user: any; tokens: AuthTokens }>('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
@@ -341,7 +369,10 @@ export const api = {
     if (data?.tokens?.refresh_token) {
       setRefreshToken(data.tokens.refresh_token);
     }
-    return data;
+    return {
+      user: normalizeAuthUser(data.user),
+      tokens: data.tokens,
+    };
   },
 
   refresh: async (token: string): Promise<AuthTokens> => {
@@ -393,7 +424,7 @@ export const api = {
     otp: string,
     newPassword: string
   ): Promise<{ user: AuthUser; tokens: AuthTokens }> => {
-    const data = await request<{ user: AuthUser; tokens: AuthTokens }>(
+    const data = await request<{ user: any; tokens: AuthTokens }>(
       '/api/v1/auth/reset-password',
       {
         method: 'POST',
@@ -410,7 +441,23 @@ export const api = {
     if (data?.tokens?.refresh_token) {
       setRefreshToken(data.tokens.refresh_token);
     }
-    return data;
+    return {
+      user: normalizeAuthUser(data.user),
+      tokens: data.tokens,
+    };
+  },
+
+  deleteAccount: async (
+    password: string,
+    confirmation: string
+  ): Promise<AccountDeletionReceipt> => {
+    return request<AccountDeletionReceipt>('/api/v1/auth/account', {
+      method: 'DELETE',
+      body: JSON.stringify({
+        password,
+        confirmation,
+      }),
+    });
   },
 
   registerPushToken: async (expoPushToken: string, platform: string): Promise<void> => {
