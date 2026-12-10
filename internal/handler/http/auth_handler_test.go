@@ -47,6 +47,7 @@ func setupAuthTestRouterWithMailer(mockRepo postgres.Querier, sec *security.Secu
 	{
 		protected.POST("/auth/logout-all", handler.LogoutAll)
 		protected.POST("/auth/change-password", handler.ChangePassword)
+		protected.DELETE("/auth/account", handler.DeleteAccount)
 		protected.POST("/devices/push-token", handler.RegisterPushToken)
 		protected.DELETE("/devices/push-token", handler.UnregisterPushToken)
 	}
@@ -62,14 +63,17 @@ func TestAuthHandler_Register(t *testing.T) {
 
 	t.Run("successful registration returns 201 Created", func(t *testing.T) {
 		mockRepo := &mockQuerierForHandler{
-			getUserByEmail: func(ctx context.Context, email string) (postgres.User, error) {
-				return postgres.User{}, pgx.ErrNoRows
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{}, pgx.ErrNoRows
 			},
 			createUser: func(ctx context.Context, arg postgres.CreateUserParams) (postgres.CreateUserRow, error) {
 				return postgres.CreateUserRow{
 					ID:        domain.UUIDToPgtype(uuid.New()),
 					Email:     arg.Email,
 					Currency:  arg.Currency,
+					FirstName: arg.FirstName,
+					LastName:  arg.LastName,
+					Username:  arg.Username,
 					CreatedAt: domain.TimestamptzToPgtype(time.Now()),
 				}, nil
 			},
@@ -77,9 +81,12 @@ func TestAuthHandler_Register(t *testing.T) {
 
 		router := setupAuthTestRouter(mockRepo, sec)
 		body, _ := json.Marshal(map[string]string{
-			"email":    "alice@example.com",
-			"password": "StrongPassword123!",
-			"currency": "USD",
+			"email":      "alice@example.com",
+			"password":   "StrongPassword123!",
+			"currency":   "USD",
+			"first_name": "Alice",
+			"last_name":  "Smith",
+			"username":   "alices",
 		})
 
 		w := httptest.NewRecorder()
@@ -90,12 +97,22 @@ func TestAuthHandler_Register(t *testing.T) {
 		if w.Code != http.StatusCreated {
 			t.Errorf("expected status 201, got %d. Body: %s", w.Code, w.Body.String())
 		}
+		var regResp struct {
+			Success bool                `json:"success"`
+			Data    service.UserProfile `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &regResp); err != nil {
+			t.Fatalf("invalid JSON response: %v", err)
+		}
+		if !regResp.Success || regResp.Data.Email != "alice@example.com" || regResp.Data.FirstName != "Alice" || regResp.Data.LastName != "Smith" || regResp.Data.Username != "alices" {
+			t.Errorf("unexpected register payload: %+v", regResp)
+		}
 	})
 
 	t.Run("conflict registration returns 409 Conflict", func(t *testing.T) {
 		mockRepo := &mockQuerierForHandler{
-			getUserByEmail: func(ctx context.Context, email string) (postgres.User, error) {
-				return postgres.User{Email: email}, nil // already exists
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{Email: email}, nil // already exists
 			},
 		}
 
@@ -140,9 +157,9 @@ func TestAuthHandler_Login(t *testing.T) {
 	testUID := uuid.New()
 
 	mockRepo := &mockQuerierForHandler{
-		getUserByEmail: func(ctx context.Context, email string) (postgres.User, error) {
+		getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
 			if email == "valid@example.com" {
-				return postgres.User{
+				return postgres.GetUserByEmailRow{
 					ID:           domain.UUIDToPgtype(testUID),
 					Email:        email,
 					PasswordHash: hashedPass,
@@ -150,7 +167,7 @@ func TestAuthHandler_Login(t *testing.T) {
 					CreatedAt:    domain.TimestamptzToPgtype(time.Now()),
 				}, nil
 			}
-			return postgres.User{}, pgx.ErrNoRows
+			return postgres.GetUserByEmailRow{}, pgx.ErrNoRows
 		},
 		createRefreshToken: func(ctx context.Context, arg postgres.CreateRefreshTokenParams) (postgres.RefreshToken, error) {
 			return postgres.RefreshToken{}, nil
@@ -188,6 +205,38 @@ func TestAuthHandler_Login(t *testing.T) {
 
 		if w.Code != http.StatusUnauthorized {
 			t.Errorf("expected status 401, got %d", w.Code)
+		}
+	})
+
+	t.Run("5 failed login attempts lock account and return 429 ACCOUNT_LOCKED", func(t *testing.T) {
+		lockoutRouter := setupAuthTestRouter(mockRepo, sec)
+		for i := 0; i < 5; i++ {
+			body, _ := json.Marshal(map[string]string{
+				"email":    "valid@example.com",
+				"password": "WrongPassword!",
+			})
+			w := httptest.NewRecorder()
+			req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBuffer(body))
+			req.Header.Set("Content-Type", "application/json")
+			lockoutRouter.ServeHTTP(w, req)
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("attempt %d: expected 401, got %d", i+1, w.Code)
+			}
+		}
+
+		body, _ := json.Marshal(map[string]string{
+			"email":    "valid@example.com",
+			"password": rawPass,
+		})
+		wLocked := httptest.NewRecorder()
+		reqLocked, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewBuffer(body))
+		reqLocked.Header.Set("Content-Type", "application/json")
+		lockoutRouter.ServeHTTP(wLocked, reqLocked)
+		if wLocked.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 ACCOUNT_LOCKED, got %d. Body: %s", wLocked.Code, wLocked.Body.String())
+		}
+		if !strings.Contains(wLocked.Body.String(), "ACCOUNT_LOCKED") {
+			t.Errorf("expected ACCOUNT_LOCKED error code, got %s", wLocked.Body.String())
 		}
 	})
 }
@@ -408,8 +457,8 @@ func TestAuthHandler_ForgotAndResetPasswordOTP(t *testing.T) {
 		tm := &handlerTestMailer{}
 		var savedHash string
 		mockRepo := &mockQuerierForHandler{
-			getUserByEmail: func(ctx context.Context, email string) (postgres.User, error) {
-				return postgres.User{ID: domain.UUIDToPgtype(testUID), Email: email, Currency: "USD"}, nil
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{ID: domain.UUIDToPgtype(testUID), Email: email, Currency: "USD"}, nil
 			},
 			getLatestActivePasswordResetOTPByEmail: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
 				if savedHash == "" {
@@ -459,6 +508,186 @@ func TestAuthHandler_ForgotAndResetPasswordOTP(t *testing.T) {
 		router.ServeHTTP(w2, req2)
 		if w2.Code != http.StatusOK {
 			t.Fatalf("expected 200 on reset-password, got %d. Body: %s", w2.Code, w2.Body.String())
+		}
+	})
+
+	t.Run("forgot-password maps provider DeliveryError to 502 EMAIL_DELIVERY_FAILED", func(t *testing.T) {
+		failMailer := &failingTestMailer{err: &mailer.DeliveryError{StatusCode: 401, ProviderMessage: "unauthorized"}}
+		mockRepo := &mockQuerierForHandler{
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{ID: domain.UUIDToPgtype(testUID), Email: email}, nil
+			},
+			getLatestActivePasswordResetOTPByEmail: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				return postgres.PasswordResetOtp{}, pgx.ErrNoRows
+			},
+		}
+		router := setupAuthTestRouterWithMailer(mockRepo, sec, failMailer)
+		body, _ := json.Marshal(map[string]string{"email": "user@example.com"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 Bad Gateway on provider error, got %d. Body: %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), "EMAIL_DELIVERY_FAILED") {
+			t.Errorf("expected EMAIL_DELIVERY_FAILED error code, got %s", w.Body.String())
+		}
+	})
+
+	t.Run("forgot-password returns 429 OTP_COOLDOWN when requested within 60s", func(t *testing.T) {
+		tm := &handlerTestMailer{}
+		mockRepo := &mockQuerierForHandler{
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{ID: domain.UUIDToPgtype(testUID), Email: email}, nil
+			},
+			getLatestActivePasswordResetOTPByEmail: func(ctx context.Context, email string) (postgres.PasswordResetOtp, error) {
+				return postgres.PasswordResetOtp{CreatedAt: domain.TimestamptzToPgtype(time.Now().Add(-10 * time.Second))}, nil
+			},
+		}
+		router := setupAuthTestRouterWithMailer(mockRepo, sec, tm)
+		body, _ := json.Marshal(map[string]string{"email": "user@example.com"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "OTP_COOLDOWN") {
+			t.Fatalf("expected 429 OTP_COOLDOWN, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("forgot-password preserves anti-enumeration 200 for unregistered email", func(t *testing.T) {
+		tm := &handlerTestMailer{}
+		mockRepo := &mockQuerierForHandler{
+			getUserByEmail: func(ctx context.Context, email string) (postgres.GetUserByEmailRow, error) {
+				return postgres.GetUserByEmailRow{}, pgx.ErrNoRows
+			},
+		}
+		router := setupAuthTestRouterWithMailer(mockRepo, sec, tm)
+		body, _ := json.Marshal(map[string]string{"email": "nonexistent@example.com"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodPost, "/api/v1/auth/forgot-password", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK || tm.otp != "" {
+			t.Fatalf("expected 200 with 0 emails sent, got %d otp=%q", w.Code, tm.otp)
+		}
+	})
+}
+
+type failingTestMailer struct{ err error }
+
+func (f *failingTestMailer) IsConfigured() bool { return true }
+func (f *failingTestMailer) SendPasswordResetOTP(ctx context.Context, toEmail, otp string, expiresInMinutes int) error {
+	return f.err
+}
+
+func TestAuthHandler_DeleteAccount(t *testing.T) {
+	sec := security.NewSecurityManager("test-jwt-secret-key-minimum-32-chars-long", 15*time.Minute)
+	testUID := uuid.New()
+	validToken, _ := sec.GenerateAccessToken(testUID)
+	rawPass := "DeleteAccountPass123!"
+	hashedPass, _ := sec.HashPassword(rawPass)
+
+	mockRepo := &mockQuerierForHandler{
+		getUserAuthByID: func(ctx context.Context, id pgtype.UUID) (postgres.GetUserAuthByIDRow, error) {
+			return postgres.GetUserAuthByIDRow{
+				ID:           domain.UUIDToPgtype(testUID),
+				Email:        "owner@example.com",
+				PasswordHash: hashedPass,
+			}, nil
+		},
+		deleteUserByID: func(ctx context.Context, id pgtype.UUID) (int64, error) {
+			return 1, nil
+		},
+	}
+
+	router := setupAuthTestRouter(mockRepo, sec)
+
+	t.Run("rejects unauthenticated request with 401", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]string{"password": rawPass, "confirmation": "DELETE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401 Unauthorized, got %d", w.Code)
+		}
+	})
+
+	t.Run("rejects missing required JSON fields with 400", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]string{"confirmation": "DELETE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 Bad Request, got %d", w.Code)
+		}
+	})
+
+	t.Run("requires confirmation DELETE", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]string{"password": rawPass, "confirmation": "NOPE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected 400 Bad Request, got %d. Body: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("rejects wrong password with 401", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]string{"password": "WrongPassword!", "confirmation": "DELETE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Errorf("expected 401 Unauthorized, got %d. Body: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("returns 404 when user no longer exists", func(t *testing.T) {
+		missingRepo := &mockQuerierForHandler{
+			getUserAuthByID: func(ctx context.Context, id pgtype.UUID) (postgres.GetUserAuthByIDRow, error) {
+				return postgres.GetUserAuthByIDRow{}, pgx.ErrNoRows
+			},
+		}
+		missingRouter := setupAuthTestRouter(missingRepo, sec)
+		body, _ := json.Marshal(map[string]string{"password": rawPass, "confirmation": "DELETE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		req.Header.Set("Content-Type", "application/json")
+		missingRouter.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Errorf("expected 404 Not Found, got %d", w.Code)
+		}
+	})
+
+	t.Run("deletes account cleanly and returns full deletion receipt", func(t *testing.T) {
+		body, _ := json.Marshal(map[string]string{"password": rawPass, "confirmation": "DELETE"})
+		w := httptest.NewRecorder()
+		req, _ := http.NewRequest(http.MethodDelete, "/api/v1/protected/auth/account", bytes.NewBuffer(body))
+		req.Header.Set("Authorization", "Bearer "+validToken)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK, got %d. Body: %s", w.Code, w.Body.String())
+		}
+		var delResp struct {
+			Success bool                           `json:"success"`
+			Data    service.AccountDeletionReceipt `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &delResp); err != nil {
+			t.Fatalf("failed to parse deletion receipt JSON: %v", err)
+		}
+		if !delResp.Success || !delResp.Data.Deleted || !delResp.Data.SubscriptionsRemoved || !delResp.Data.WarrantiesRemoved || !delResp.Data.SessionsRevoked || delResp.Data.DeletedAt.IsZero() {
+			t.Errorf("unexpected deletion receipt payload: %+v", delResp)
 		}
 	})
 }
