@@ -69,6 +69,11 @@ DELETE FROM warranties
 WHERE id = $1 AND user_id = $2
 RETURNING receipt_url;
 
+-- name: ListWarrantyReceiptURLsByUser :many
+SELECT receipt_url
+FROM warranties
+WHERE user_id = $1 AND receipt_url IS NOT NULL AND receipt_url <> '';
+
 -- name: GetExpiringWarranties :many
 SELECT *
 FROM warranties

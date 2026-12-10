@@ -2,25 +2,32 @@
 INSERT INTO users (
     email,
     password_hash,
-    currency
+    currency,
+    first_name,
+    last_name,
+    username
 ) VALUES (
-    $1, $2, $3
+    $1, $2, $3, $4, $5, $6
 )
-RETURNING id, email, currency, created_at, updated_at;
+RETURNING id, email, currency, first_name, last_name, username, created_at, updated_at;
 
 -- name: GetUserByEmail :one
-SELECT id, email, password_hash, currency, created_at, updated_at
+SELECT id, email, password_hash, currency, first_name, last_name, username, created_at, updated_at
 FROM users
-WHERE email = $1;
+WHERE LOWER(email) = LOWER($1);
 
 -- name: GetUserByID :one
-SELECT id, email, currency, created_at, updated_at
+SELECT id, email, currency, first_name, last_name, username, created_at, updated_at
 FROM users
 WHERE id = $1;
 
 -- name: GetUserAuthByID :one
-SELECT id, email, password_hash, currency, created_at, updated_at
+SELECT id, email, password_hash, currency, first_name, last_name, username, created_at, updated_at
 FROM users
+WHERE id = $1;
+
+-- name: DeleteUserByID :execrows
+DELETE FROM users
 WHERE id = $1;
 
 -- name: UpdateUserPassword :exec
